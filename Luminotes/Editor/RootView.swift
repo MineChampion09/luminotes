@@ -2,11 +2,11 @@ import AppKit
 import SwiftUI
 
 struct RootView: View {
-    @ObservedObject var viewModel: EditorViewModel
+    @Bindable var viewModel: EditorViewModel
 
     var body: some View {
         ZStack {
-            WindowGlassBackground()
+            SolidWindowBackground()
 
             HStack(spacing: 0) {
                 if viewModel.isSidebarVisible {
@@ -47,7 +47,7 @@ struct RootView: View {
 }
 
 private struct ProjectEmptyView: View {
-    @ObservedObject var viewModel: EditorViewModel
+    let viewModel: EditorViewModel
 
     private var hasNotes: Bool {
         viewModel.projectFiles.contains(where: { $0.isMarkdown })
@@ -68,21 +68,9 @@ private struct ProjectEmptyView: View {
                         .foregroundStyle(Palette.secondaryText)
                 }
 
-                VStack(spacing: 6) {
-                    Text(hasNotes ? "Select a note" : "No Markdown files yet")
-                        .font(.system(size: 22, weight: .semibold))
-                        .foregroundStyle(Palette.primaryText)
-
-                    Text(
-                        hasNotes
-                            ? "Choose a note from the sidebar, or create a new one."
-                            : "Create a note here, or choose a different folder from the sidebar."
-                    )
-                    .font(.system(size: 13))
-                    .foregroundStyle(Palette.secondaryText)
-                    .multilineTextAlignment(.center)
-                    .lineSpacing(2)
-                }
+                Text(hasNotes ? "Select a note" : "No Markdown files yet")
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(Palette.primaryText)
 
                 HStack(spacing: 8) {
                     Button {
@@ -134,8 +122,8 @@ private struct WindowConfigurator: NSViewRepresentable {
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             window.isMovableByWindowBackground = true
-            window.isOpaque = false
-            window.backgroundColor = .clear
+            window.isOpaque = true
+            window.backgroundColor = WindowSurface.color
             window.hasShadow = true
             window.minSize = NSSize(width: 900, height: 600)
             window.styleMask.insert(.fullSizeContentView)

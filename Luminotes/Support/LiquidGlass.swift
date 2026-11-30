@@ -135,31 +135,27 @@ extension ButtonStyle where Self == PlainGrabButtonStyle {
     static var plainGrab: PlainGrabButtonStyle { PlainGrabButtonStyle() }
 }
 
-struct WindowGlassBackground: View {
-    var body: some View {
-        ZStack {
-            VisualEffectView(material: .underWindowBackground, blendingMode: .behindWindow)
-            Palette.windowTint
-        }
-        .ignoresSafeArea()
-    }
+/// The opaque replacement for the old desktop-blur window backdrop. The tint
+/// used to be drawn over a blur; with an opaque window the same base color is
+/// drawn at full opacity, so the window keeps its tone without compositing the
+/// desktop behind it.
+enum WindowSurface {
+    /// The base colors of `NSColor.luminotesWindowTint`, but fully opaque. The
+    /// tint is normally layered over the desktop blur at 0.78 alpha; an opaque
+    /// window needs the same tone at full alpha.
+    static let color = NSColor.dynamic(
+        name: "LuminotesWindowSurface",
+        light: NSColor(hex: 0xF7F7F4),
+        dark: NSColor(hex: 0x1B1B1B)
+    )
+
+    static var fill: Color { Color(nsColor: color) }
 }
 
-struct GlassSurface: View {
-    var cornerRadius: CGFloat = 12
-
+struct SolidWindowBackground: View {
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-
-        if #available(macOS 26.0, *) {
-            shape
-                .fill(Color.clear)
-                .glassEffect(.regular, in: shape)
-        } else {
-            shape
-                .fill(.ultraThinMaterial)
-                .overlay(shape.stroke(Color.white.opacity(0.08), lineWidth: 0.7))
-        }
+        WindowSurface.fill
+            .ignoresSafeArea()
     }
 }
 
@@ -178,26 +174,6 @@ struct LiquidGlassBackground: NSViewRepresentable {
     func updateNSView(_ view: NSGlassEffectView, context: Context) {
         view.cornerRadius = cornerRadius
         view.tintColor = tintColor
-    }
-}
-
-struct VisualEffectView: NSViewRepresentable {
-    var material: NSVisualEffectView.Material = .sidebar
-    var blendingMode: NSVisualEffectView.BlendingMode = .withinWindow
-    var state: NSVisualEffectView.State = .active
-
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = material
-        view.blendingMode = blendingMode
-        view.state = state
-        return view
-    }
-
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.material = material
-        nsView.blendingMode = blendingMode
-        nsView.state = state
     }
 }
 
@@ -222,6 +198,25 @@ extension View {
         }
     }
 
+    /// The opaque replacement for `glassPanel` on surfaces that live in note
+    /// content (blocks, tables, database panels). A flat fill with a hairline
+    /// border, with no blur or shadow, so content stays cheap to composite.
+    /// Floating chrome should keep using `glassPanel`.
+    func opaquePanel(
+        cornerRadius: CGFloat = 12,
+        fill: Color = Palette.menu,
+        border: Color? = Palette.border
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+
+        return self
+            .background(shape.fill(fill))
+            .overlay {
+                if let border {
+                    shape.strokeBorder(border, lineWidth: 0.7)
+                }
+            }
+    }
 
     /// The real AppKit Liquid Glass material, used for the PDF editor chrome.
     @ViewBuilder

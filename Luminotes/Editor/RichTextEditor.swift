@@ -22,6 +22,7 @@ struct RichTextEditor: NSViewRepresentable {
     func makeNSView(context: Context) -> BlockTextContainerView {
         let textView = BlockTextView()
         let container = BlockTextContainerView(textView: textView)
+        container.blockID = block.id
         container.minimumHeight = minHeight
 
         textView.isRichText = true
@@ -66,6 +67,7 @@ struct RichTextEditor: NSViewRepresentable {
     }
 
     func updateNSView(_ container: BlockTextContainerView, context: Context) {
+        container.blockID = block.id
         context.coordinator.update(block: block, placeholder: placeholder, minHeight: minHeight, force: false, justified: justifyText, fontSize: bodyFontSize, lineSpacing: lineSpacing, colorScheme: colorScheme, focusRequest: focusRequest)
     }
 
@@ -73,6 +75,10 @@ struct RichTextEditor: NSViewRepresentable {
         guard let width = proposal.width else { return nil }
         let height = nsView.requiredHeight(for: width)
         return CGSize(width: width, height: height)
+    }
+
+    static func dismantleNSView(_ nsView: BlockTextContainerView, coordinator: Coordinator) {
+        coordinator.tearDown()
     }
 
     @MainActor
@@ -96,9 +102,25 @@ struct RichTextEditor: NSViewRepresentable {
         private var suppressedSlashLocation: Int?
         private var inlineMathPopover: NSPopover?
 
+        /// Text typed since the last model publication. The text view is the
+        /// source of truth while typing; publishing is debounced so SwiftUI,
+        /// autosave, and the document cache don't wake up on every keystroke.
+        private var pendingText: RichText?
+        private var pendingBlockID: UUID?
+        private var pendingTask: Task<Void, Never>?
+        private var isFlusherInstalled = false
+        private let flusherToken = UUID()
+
+        private static let pendingFlushDelay: UInt64 = 120_000_000
+        private static let markdownClosers: Set<unichar> = [42, 95, 126, 96, 41] // * _ ~ ` )
+
         init(viewModel: EditorViewModel, blockID: UUID) {
             self.viewModel = viewModel
             self.blockID = blockID
+        }
+
+        isolated deinit {
+            pendingTask?.cancel()
         }
 
         func attach(textView: BlockTextView, container: BlockTextContainerView) {
@@ -117,8 +139,17 @@ struct RichTextEditor: NSViewRepresentable {
             colorScheme: ColorScheme,
             focusRequest: FocusRequest?
         ) {
+            if block.id != blockID {
+                // A queued keystroke belongs to the block that was being
+                // edited. Publish it before this coordinator represents a
+                // different block, and force the text view to adopt the new
+                // block's text even when both blocks happen to look alike.
+                flushPendingText()
+                blockID = block.id
+                lastPublished = nil
+            }
+
             guard let textView, let container else { return }
-            blockID = block.id
             if abs(container.minimumHeight - minHeight) > 0.5 {
                 container.minimumHeight = minHeight
             }
@@ -145,7 +176,13 @@ struct RichTextEditor: NSViewRepresentable {
                 lastLineSpacing != lineSpacing ||
                 lastColorScheme != colorScheme
 
-            if needsTextUpdate {
+            // While typing is debounced the text view is deliberately ahead of
+            // the model. Applying the model's older text here would overwrite
+            // what the user just typed, so leave the text view alone until the
+            // pending text has been published. Focus requests below still run.
+            let textViewIsAheadOfModel = pendingText != nil && !force
+
+            if needsTextUpdate && !textViewIsAheadOfModel {
                 let previousSelection = textView.selectedRange()
                 let wasFirstResponder = textView.window?.firstResponder === textView
 
@@ -154,11 +191,16 @@ struct RichTextEditor: NSViewRepresentable {
                 textView.textContainerInset = NSSize(width: 0, height: block.type == .code ? 8 : 2)
 
                 isProgrammaticUpdate = true
-                let attributed = block.text.attributedString(
+                let attributed = BlockAttributedStringCache.shared.attributedString(
+                    for: block.text,
+                    type: block.type,
                     baseFont: baseFont,
                     color: textColor,
                     paragraphStyle: paragraphStyle,
-                    allowsInlineStyles: block.type.supportsInlineStyles
+                    fontSize: fontSize,
+                    lineSpacing: lineSpacing,
+                    justified: justified,
+                    colorSchemeIsDark: colorScheme == .dark
                 )
                 textView.textStorage?.setAttributedString(attributed)
 
@@ -181,6 +223,16 @@ struct RichTextEditor: NSViewRepresentable {
                 lastFontSize = fontSize
                 lastLineSpacing = lineSpacing
                 lastColorScheme = colorScheme
+
+                // Mirror the layout inputs only after the text has actually
+                // been applied, so a cache key can never describe content the
+                // text view does not contain.
+                container.blockType = block.type
+                container.blockIndent = block.indent
+                container.bodyFontSize = fontSize
+                container.lineSpacing = lineSpacing
+                container.justified = justified
+                container.colorSchemeIsDark = colorScheme == .dark
 
                 if wasFirstResponder {
                     textView.setSelectedRange(NSRange(location: location, length: 0))
@@ -222,6 +274,8 @@ struct RichTextEditor: NSViewRepresentable {
         /// type in the middle of a keystroke.
         private func applyModelBlock(_ block: Block, selection: Int) {
             guard let textView, let container else { return }
+            cancelPendingText()
+
             let baseFont = BlockTypography.font(for: block.type)
             let textColor = BlockTypography.color(for: block.type)
             let paragraphStyle = BlockTypography.paragraphStyle(
@@ -231,11 +285,16 @@ struct RichTextEditor: NSViewRepresentable {
 
             isProgrammaticUpdate = true
             textView.textStorage?.setAttributedString(
-                block.text.attributedString(
+                BlockAttributedStringCache.shared.attributedString(
+                    for: block.text,
+                    type: block.type,
                     baseFont: baseFont,
                     color: textColor,
                     paragraphStyle: paragraphStyle,
-                    allowsInlineStyles: block.type.supportsInlineStyles
+                    fontSize: Double(BlockTypography.storedBodyFontSize),
+                    lineSpacing: Double(BlockTypography.storedLineSpacing),
+                    justified: lastJustified,
+                    colorSchemeIsDark: (lastColorScheme ?? .light) == .dark
                 )
             )
             let length = textView.string.utf16.count
@@ -255,6 +314,15 @@ struct RichTextEditor: NSViewRepresentable {
             lastPlaceholder = block.placeholder
             lastBaseFont = baseFont
             textView.needsDisplay = true
+
+            container.blockType = block.type
+            container.blockIndent = block.indent
+            container.bodyFontSize = Double(BlockTypography.storedBodyFontSize)
+            container.lineSpacing = Double(BlockTypography.storedLineSpacing)
+            container.justified = lastJustified
+            if let lastColorScheme {
+                container.colorSchemeIsDark = lastColorScheme == .dark
+            }
             container.invalidateIntrinsicContentSize()
         }
 
@@ -270,6 +338,100 @@ struct RichTextEditor: NSViewRepresentable {
             ]
         }
 
+        // MARK: - Pending publication
+
+        private func installPendingTextFlusher() {
+            guard !isFlusherInstalled else { return }
+            isFlusherInstalled = true
+            viewModel.installPendingTextFlush(token: flusherToken) { [weak self] in
+                self?.flushPendingText()
+            }
+        }
+
+        /// Publishes the most recent keystroke immediately. The pending value is
+        /// cleared before `updateText` runs, so the `scheduleSave` call it
+        /// triggers cannot recurse back into another flush.
+        private func flushPendingText() {
+            guard let text = pendingText, let blockID = pendingBlockID else { return }
+            pendingText = nil
+            pendingBlockID = nil
+            pendingTask?.cancel()
+            pendingTask = nil
+            viewModel.updateText(blockID, text: text)
+        }
+
+        /// Drops queued text because a path already published a newer value
+        /// straight from the text view (Markdown shortcut, style toggle, math).
+        private func cancelPendingText() {
+            pendingText = nil
+            pendingBlockID = nil
+            pendingTask?.cancel()
+            pendingTask = nil
+        }
+
+        private func enqueueTextPublication(_ text: RichText) {
+            pendingText = text
+            pendingBlockID = blockID
+            pendingTask?.cancel()
+            let delay = Self.pendingFlushDelay
+            pendingTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: delay)
+                guard !Task.isCancelled else { return }
+                self?.flushPendingText()
+            }
+        }
+
+        func tearDown() {
+            flushPendingText()
+            cancelPendingText()
+            isFlusherInstalled = false
+            viewModel.clearPendingTextFlush(token: flusherToken)
+            textView?.delegate = nil
+        }
+
+        /// Repaints the caret's line (plus one line above and below). The text
+        /// view already invalidates the glyphs it edited; this only adds the
+        /// surrounding line fragments the caret can move into. Empty text or a
+        /// height change needs the visible area so the placeholder and reflowed
+        /// lines are drawn or erased.
+        private func invalidateEditedRegion(fullRepaint: Bool) {
+            guard let textView else { return }
+            if fullRepaint {
+                let visible = textView.visibleRect
+                textView.setNeedsDisplay(visible.isEmpty ? textView.bounds : visible)
+                return
+            }
+            guard let layoutManager = textView.layoutManager,
+                  let textContainer = textView.textContainer else {
+                textView.setNeedsDisplay(textView.visibleRect)
+                return
+            }
+
+            let nsText = textView.string as NSString
+            let length = nsText.length
+            let caret = min(textView.selectedRange().location, length)
+            let lineRange = nsText.lineRange(for: NSRange(location: caret, length: 0))
+            var start = lineRange.location
+            var end = lineRange.location + lineRange.length
+            if start > 0 {
+                start = nsText.lineRange(for: NSRange(location: start - 1, length: 0)).location
+            }
+            if end < length {
+                let nextLine = nsText.lineRange(for: NSRange(location: end, length: 0))
+                end = nextLine.location + nextLine.length
+            }
+
+            let characterRange = NSRange(location: start, length: max(end - start, 1))
+            let glyphRange = layoutManager.glyphRange(
+                forCharacterRange: characterRange,
+                actualCharacterRange: nil
+            )
+            var rect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+            rect.origin.x += textView.textContainerInset.width
+            rect.origin.y += textView.textContainerInset.height
+            textView.setNeedsDisplay(rect.insetBy(dx: -2, dy: -2))
+        }
+
         // MARK: - NSTextViewDelegate
 
         func textDidChange(_ notification: Notification) {
@@ -280,6 +442,8 @@ struct RichTextEditor: NSViewRepresentable {
                 return
             }
 
+            installPendingTextFlusher()
+
             if lastType != .code && lastType != .math {
                 // Only run the inline-format regexes when the user just typed a
                 // closing delimiter. Running all of them on every keystroke is
@@ -289,8 +453,7 @@ struct RichTextEditor: NSViewRepresentable {
                 let lastCode: unichar = (cursor > 0 && cursor <= nsString.length)
                     ? nsString.character(at: cursor - 1)
                     : 0
-                let markdownClosers: Set<unichar> = [42, 95, 126, 96, 41] // * _ ~ ` )
-                if markdownClosers.contains(lastCode) {
+                if Self.markdownClosers.contains(lastCode) {
                     autoformatInlineMarkdown(in: textView, storage: storage)
                 }
                 if lastCode == 36 { // $
@@ -298,22 +461,30 @@ struct RichTextEditor: NSViewRepresentable {
                 }
             }
 
-            let text = RichText(attributed: textView.attributedString())
+            // Read the text storage directly. `attributedString()` would make a
+            // full copy of the block before enumerating its attributes.
+            let text = RichText(attributed: storage)
+            let wasEmpty = lastPublished?.isEmpty ?? true
             if viewModel.handleMarkdownShortcut(blockID, text: text) {
+                cancelPendingText()
                 if let updated = viewModel.note.blocks.first(where: { $0.id == blockID }) {
                     applyModelBlock(updated, selection: 0)
                 } else {
                     lastPublished = nil
                 }
-                container?.invalidateIntrinsicContentSize()
+                container?.invalidateIntrinsicContentSizeIfHeightChanged()
+                updateSlashContext()
                 return
             }
 
             lastPublished = text
-            viewModel.updateText(blockID, text: text)
+            enqueueTextPublication(text)
             updateSlashContext()
-            container?.invalidateIntrinsicContentSize()
-            textView.needsDisplay = true
+            let heightChanged =
+                container?.invalidateIntrinsicContentSizeIfHeightChanged() ?? false
+            invalidateEditedRegion(
+                fullRepaint: wasEmpty || text.isEmpty || heightChanged
+            )
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {
@@ -323,12 +494,19 @@ struct RichTextEditor: NSViewRepresentable {
 
         func textDidBeginEditing(_ notification: Notification) {
             suppressedSlashLocation = nil
+            installPendingTextFlusher()
+            // Pending text cannot survive a focus change anyway; fold it in
+            // before adopting the new state.
+            flushPendingText()
             textView?.needsDisplay = true
             viewModel.focusChanged(to: blockID)
             updateSlashContext()
         }
 
         func textDidEndEditing(_ notification: Notification) {
+            flushPendingText()
+            isFlusherInstalled = false
+            viewModel.clearPendingTextFlush(token: flusherToken)
             textView?.needsDisplay = true
             if viewModel.focusedBlockID == blockID {
                 viewModel.focusChanged(to: nil)
@@ -453,6 +631,9 @@ struct RichTextEditor: NSViewRepresentable {
                     viewModel.moveSlashSelection(1)
                     return true
                 case 36: // return
+                    // The command handler reads the block's text from the
+                    // model, so fold any debounced keystrokes in first.
+                    flushPendingText()
                     viewModel.chooseSelectedSlashCommand()
                     return true
                 case 53: // escape
@@ -489,6 +670,7 @@ struct RichTextEditor: NSViewRepresentable {
                     viewModel.newNote()
                     return true
                 case "r" where flags.contains(.shift):
+                    flushPendingText()
                     viewModel.focusTitle()
                     return true
                 case "b" where !flags.contains(.shift):
@@ -576,7 +758,7 @@ struct RichTextEditor: NSViewRepresentable {
         private func splitBlockAtCaret() {
             guard let textView else { return }
             let selection = textView.selectedRange()
-            let attributed = textView.attributedString()
+            let attributed = textView.textStorage ?? textView.attributedString()
             let leftRange = NSRange(location: 0, length: selection.location)
             let rightLocation = min(selection.location + selection.length, attributed.length)
             let rightRange = NSRange(location: rightLocation, length: attributed.length - rightLocation)
@@ -679,7 +861,8 @@ struct RichTextEditor: NSViewRepresentable {
 
         private func publishCurrentText() {
             guard let textView else { return }
-            let text = RichText(attributed: textView.attributedString())
+            cancelPendingText()
+            let text = RichText(attributed: textView.textStorage ?? textView.attributedString())
             lastPublished = text
             viewModel.updateText(blockID, text: text)
             container?.invalidateIntrinsicContentSize()
@@ -700,22 +883,27 @@ struct RichTextEditor: NSViewRepresentable {
             }
         }
 
+        /// Compiled once instead of on every keystroke that closes a delimiter.
+        private static let inlinePatterns: [InlinePattern] = [
+            InlinePattern(pattern: "\\[([^\\]\\n]+?)\\]\\(([^)\\s]+)\\)", isLink: true),
+            InlinePattern(pattern: "\\*\\*(?=\\S)([^*\\n]+?)(?<=\\S)\\*\\*", trait: .bold),
+            InlinePattern(pattern: "~~(?=\\S)([^~\\n]+?)(?<=\\S)~~", trait: .strikethrough),
+            InlinePattern(pattern: "`(?=\\S)([^`\\n]+?)(?<=\\S)`", trait: .code),
+            InlinePattern(pattern: "(?<!\\*)\\*(?!\\*)(?=\\S)([^*\\n]+?)(?<=\\S)\\*(?!\\*)", trait: .italic),
+            InlinePattern(pattern: "(?<!\\w)_(?!_)(?=\\S)([^_\\n]+?)(?<=\\S)_(?!\\w)", trait: .italic)
+        ]
+
+        private static let inlineMathRegex = try! NSRegularExpression(
+            pattern: #"(?<!\$)\$(?!\$)([^$\n]+?)(?<!\\)\$(?!\$)"#
+        )
+
         private func autoformatInlineMarkdown(in textView: BlockTextView, storage: NSTextStorage) {
             guard textView.selectedRange().length == 0 else { return }
-
-            let patterns: [InlinePattern] = [
-                InlinePattern(pattern: "\\[([^\\]\\n]+?)\\]\\(([^)\\s]+)\\)", isLink: true),
-                InlinePattern(pattern: "\\*\\*(?=\\S)([^*\\n]+?)(?<=\\S)\\*\\*", trait: .bold),
-                InlinePattern(pattern: "~~(?=\\S)([^~\\n]+?)(?<=\\S)~~", trait: .strikethrough),
-                InlinePattern(pattern: "`(?=\\S)([^`\\n]+?)(?<=\\S)`", trait: .code),
-                InlinePattern(pattern: "(?<!\\*)\\*(?!\\*)(?=\\S)([^*\\n]+?)(?<=\\S)\\*(?!\\*)", trait: .italic),
-                InlinePattern(pattern: "(?<!\\w)_(?!_)(?=\\S)([^_\\n]+?)(?<=\\S)_(?!\\w)", trait: .italic)
-            ]
 
             var cursor = textView.selectedRange().location
             var didChange = false
 
-            for pattern in patterns {
+            for pattern in Self.inlinePatterns {
                 let result = apply(pattern: pattern, storage: storage, cursor: cursor)
                 cursor = result.cursor
                 didChange = didChange || result.changed
@@ -730,7 +918,7 @@ struct RichTextEditor: NSViewRepresentable {
                 paragraphStyle: BlockTypography.paragraphStyle(for: lastType ?? .paragraph, justified: lastJustified)
             )
             textView.needsDisplay = true
-            container?.invalidateIntrinsicContentSize()
+            container?.invalidateIntrinsicContentSizeIfHeightChanged()
         }
 
         private func autoformatInlineMath(in textView: BlockTextView, storage: NSTextStorage) {
@@ -738,8 +926,7 @@ struct RichTextEditor: NSViewRepresentable {
             let source = storage.string
             guard source.contains("$") else { return }
 
-            let pattern = #"(?<!\$)\$(?!\$)([^$\n]+?)(?<!\\)\$(?!\$)"#
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { return }
+            let regex = Self.inlineMathRegex
             let nsSource = source as NSString
             let matches = regex.matches(in: source, range: NSRange(location: 0, length: nsSource.length))
             guard !matches.isEmpty else { return }
@@ -782,7 +969,7 @@ struct RichTextEditor: NSViewRepresentable {
                 paragraphStyle: paragraphStyle
             )
             textView.needsDisplay = true
-            container?.invalidateIntrinsicContentSize()
+            container?.invalidateIntrinsicContentSizeIfHeightChanged()
         }
 
         private func apply(
@@ -873,12 +1060,21 @@ struct RichTextEditor: NSViewRepresentable {
             let caret = min(textView.selectedRange().location, nsText.length)
             guard caret > 0 else { return nil }
 
-            let before = nsText.substring(to: caret) as NSString
-            let slashRange = before.range(of: "/", options: .backwards)
+            // A slash command cannot span lines, so scan only the current line.
+            // This avoids copying the whole prefix to a substring on every
+            // selection change.
+            let lineStart = nsText.lineRange(for: NSRange(location: caret, length: 0)).location
+            guard caret > lineStart else { return nil }
+
+            let slashRange = nsText.range(
+                of: "/",
+                options: .backwards,
+                range: NSRange(location: lineStart, length: caret - lineStart)
+            )
             guard slashRange.location != NSNotFound else { return nil }
             let slashLocation = slashRange.location
 
-            if slashLocation > 0 {
+            if slashLocation > lineStart {
                 let previous = nsText.substring(with: NSRange(location: slashLocation - 1, length: 1))
                 if !previous.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     return nil
@@ -988,10 +1184,25 @@ final class BlockTextView: NSTextView {
 
 final class BlockTextContainerView: NSView {
     let textView: BlockTextView
+    var blockID: UUID?
     var minimumHeight: CGFloat = 26
+    /// Installed by the virtualized editor table so a reflow can invalidate just
+    /// that block's row height. Only one editor exists at a time.
+    static var onHeightChange: ((UUID, CGFloat) -> Void)?
+    /// Layout inputs mirrored from the model by the coordinator. They are only
+    /// committed when text is applied, so they always describe the attributed
+    /// string currently in `textView`.
+    var blockType: BlockType = .paragraph
+    var blockIndent = 0
+    var bodyFontSize = 16.0
+    var lineSpacing = 4.0
+    var justified = true
+    var colorSchemeIsDark = false
     private var cachedHeight: CGFloat = 0
     private var cachedWidth: CGFloat = 0
     private var heightDirty = true
+    private var lastReportedHeight: CGFloat?
+    private var heightReportScheduled = false
 
     init(textView: BlockTextView) {
         self.textView = textView
@@ -1014,6 +1225,50 @@ final class BlockTextContainerView: NSView {
     override func invalidateIntrinsicContentSize() {
         heightDirty = true
         super.invalidateIntrinsicContentSize()
+        scheduleHeightReport()
+    }
+
+    /// Keystrokes usually don't reflow a block, so measure first and only tell
+    /// SwiftUI to relayout the row when the height really changed.
+    @discardableResult
+    func invalidateIntrinsicContentSizeIfHeightChanged() -> Bool {
+        let width = bounds.width > 1
+            ? bounds.width
+            : (cachedWidth > 1 ? cachedWidth : 640)
+        let previousHeight = cachedHeight
+        heightDirty = true
+        let newHeight = requiredHeight(for: width)
+        guard abs(newHeight - previousHeight) > 0.5 else { return false }
+        super.invalidateIntrinsicContentSize()
+        reportHeightChange(newHeight)
+        return true
+    }
+
+    /// Measuring is deferred so the invalidate can be called from inside a
+    /// layout pass without re-entering text layout.
+    private func scheduleHeightReport() {
+        guard !heightReportScheduled else { return }
+        heightReportScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.heightReportScheduled = false
+                guard self.window != nil else { return }
+                let width = self.bounds.width > 1
+                    ? self.bounds.width
+                    : (self.cachedWidth > 1 ? self.cachedWidth : 640)
+                self.reportHeightChange(self.requiredHeight(for: width))
+            }
+        }
+    }
+
+    private func reportHeightChange(_ height: CGFloat) {
+        guard let blockID else { return }
+        if let lastReportedHeight, abs(height - lastReportedHeight) <= 0.5 {
+            return
+        }
+        lastReportedHeight = height
+        Self.onHeightChange?(blockID, height)
     }
 
     override func layout() {
@@ -1028,29 +1283,256 @@ final class BlockTextContainerView: NSView {
         }
     }
 
+    /// Height is measured in two layers: this instance's `cachedWidth`/
+    /// `cachedHeight` short-circuit repeated calls, and `BlockHeightCache`
+    /// survives view teardown so a row that scrolls back in does not have to
+    /// lay its text out again. The process-wide entry stores the *unclamped*
+    /// measured height; `minimumHeight` is applied on every read so entries are
+    /// shared safely between rows with different minimums.
     func requiredHeight(for width: CGFloat) -> CGFloat {
         let safeWidth = max(width, 1)
         if !heightDirty, abs(safeWidth - cachedWidth) < 0.5 {
             return cachedHeight
         }
 
+        // The key is derived from the live text storage, not from the model,
+        // so it also tracks debounced keystrokes that have not been published
+        // yet. A hit therefore cannot return a stale height for edited text.
+        // Hashing the text is linear in block length but far cheaper than
+        // `ensureLayout`; a hit also leaves the text view's frame alone because
+        // `layout()` sizes it once SwiftUI assigns the container's frame.
+        let key = heightCacheKey(for: safeWidth)
+        if let usedHeight = BlockHeightCache.shared.height(for: key) {
+            let height = max(minimumHeight, usedHeight)
+            cachedWidth = safeWidth
+            cachedHeight = height
+            heightDirty = false
+            return height
+        }
+
         textView.frame.size.width = safeWidth
         textView.textContainer?.containerSize = NSSize(width: safeWidth, height: .greatestFiniteMagnitude)
         textView.textContainer?.widthTracksTextView = true
 
-        let height: CGFloat
+        let usedHeight: CGFloat
         if let layoutManager = textView.layoutManager,
            let textContainer = textView.textContainer {
             layoutManager.ensureLayout(for: textContainer)
             let used = layoutManager.usedRect(for: textContainer)
-            height = max(minimumHeight, ceil(used.height + textView.textContainerInset.height * 2))
+            usedHeight = ceil(used.height + textView.textContainerInset.height * 2)
         } else {
-            height = max(minimumHeight, textView.textContainerInset.height * 2 + 18)
+            usedHeight = textView.textContainerInset.height * 2 + 18
         }
+        BlockHeightCache.shared.store(usedHeight, for: key)
 
         cachedWidth = safeWidth
-        cachedHeight = height
+        cachedHeight = max(minimumHeight, usedHeight)
         heightDirty = false
-        return height
+        return cachedHeight
+    }
+
+    /// Cheap content identity for the height cache. The plain string is hashed
+    /// plus every attribute that can change line layout: per-run fonts (inline
+    /// bold/italic/code), paragraph style, and math attachment bounds. Colour,
+    /// underline, and links are intentionally omitted because they do not
+    /// affect line breaking or line height. If a new layout-affecting attribute
+    /// is ever introduced, it must be mixed in here as well.
+    private func heightCacheKey(for width: CGFloat) -> BlockHeightKey {
+        var hasher = Hasher()
+        let text = textView.textStorage?.string ?? ""
+        hasher.combine(text)
+        if let storage = textView.textStorage, storage.length > 0 {
+            storage.enumerateAttributes(
+                in: NSRange(location: 0, length: storage.length),
+                options: []
+            ) { attributes, _, _ in
+                if let latex = attributes[.luminotesMath] as? String {
+                    hasher.combine(latex)
+                }
+                if let font = attributes[.font] as? NSFont {
+                    hasher.combine(font.fontName)
+                    hasher.combine(Double(font.pointSize))
+                    hasher.combine(font.fontDescriptor.symbolicTraits.rawValue)
+                }
+                if let style = attributes[.paragraphStyle] as? NSParagraphStyle {
+                    hasher.combine(Double(style.lineSpacing))
+                    hasher.combine(style.alignment.rawValue)
+                    hasher.combine(Double(style.hyphenationFactor))
+                }
+                if let attachment = attributes[.attachment] as? NSTextAttachment {
+                    hasher.combine(Double(attachment.bounds.width))
+                    hasher.combine(Double(attachment.bounds.height))
+                    hasher.combine(Double(attachment.bounds.origin.y))
+                }
+            }
+        }
+
+        return BlockHeightKey(
+            contentHash: UInt64(bitPattern: Int64(hasher.finalize())),
+            contentUTF16Length: text.utf16.count,
+            blockType: blockType.rawValue,
+            indent: blockIndent,
+            // Half-point buckets match the container's existing 0.5pt
+            // tolerance. An unbounded proposal cannot be bucketed, and points
+            // beyond 10M never wrap, so they share the unbounded bucket.
+            widthBucket: width.isFinite
+                ? Int((min(width, 10_000_000) * 2).rounded())
+                : Int.max,
+            bodyFontSize: bodyFontSize,
+            lineSpacing: lineSpacing,
+            colorSchemeIsDark: colorSchemeIsDark,
+            justified: justified,
+            appearance: NSApp?.effectiveAppearance.name.rawValue ?? "none",
+            containerInset: Double(textView.textContainerInset.height)
+        )
+    }
+}
+
+// MARK: - Realization caches
+
+/// Identity plus layout inputs for a measured block height. `contentHash` and
+/// `contentUTF16Length` come from the text view's current text storage; the
+/// rest disambiguate the non-text layout inputs. `Hasher` is per-process seeded,
+/// which is sufficient for an in-memory cache (entries never outlive the app).
+private struct BlockHeightKey: Hashable {
+    let contentHash: UInt64
+    let contentUTF16Length: Int
+    let blockType: String
+    let indent: Int
+    let widthBucket: Int
+    let bodyFontSize: Double
+    let lineSpacing: Double
+    let colorSchemeIsDark: Bool
+    let justified: Bool
+    let appearance: String
+    let containerInset: Double
+}
+
+/// Bounded FIFO cache of measured heights. Entries hold the height *before* the
+/// row's `minimumHeight` clamp so rows of different types can share them.
+/// Main-thread only: all callers are NSView/Coordinator code.
+private final class BlockHeightCache {
+    static let shared = BlockHeightCache()
+
+    private let limit = 4096
+    private var entries: [BlockHeightKey: CGFloat] = [:]
+    private var fifo: [BlockHeightKey] = []
+    private var nextSlot = 0
+
+    func height(for key: BlockHeightKey) -> CGFloat? {
+        entries[key]
+    }
+
+    func store(_ height: CGFloat, for key: BlockHeightKey) {
+        if entries[key] != nil {
+            // Refresh in place; the FIFO slot still points at this key.
+            entries[key] = height
+            return
+        }
+        if fifo.count < limit {
+            fifo.append(key)
+        } else {
+            entries.removeValue(forKey: fifo[nextSlot])
+            fifo[nextSlot] = key
+            nextSlot = (nextSlot + 1) % limit
+        }
+        entries[key] = height
+    }
+}
+
+/// Bounded cache of attributed strings built from a block's `RichText`.
+///
+/// The key covers everything `RichText.attributedString(baseFont:color:
+/// paragraphStyle:allowsInlineStyles:)` reads: the full run list (text, styles,
+/// links, LaTeX), the block type (font family/weight, inline styles, colour),
+/// body font size, line spacing, justification, colour scheme, and the effective
+/// appearance (math images are rasterized for the current appearance). Indent
+/// and container width are deliberately excluded because they do not affect the
+/// attributed string. Entries are content-addressed, so sharing one between two
+/// identical blocks is safe; a hit is additionally verified against the exact
+/// string the text view expects, so a hash collision can never hand a block
+/// another block's text. Callers must derive `baseFont`, `color`, and
+/// `paragraphStyle` from the same `type`/`fontSize`/`lineSpacing`/`justified`
+/// inputs that are passed here.
+private final class BlockAttributedStringCache {
+    static let shared = BlockAttributedStringCache()
+
+    private static let version = 1
+    private let cache = NSCache<NSString, NSAttributedString>()
+
+    private init() {
+        cache.countLimit = 4096
+        cache.totalCostLimit = 48 * 1024 * 1024
+    }
+
+    @MainActor
+    func attributedString(
+        for text: RichText,
+        type: BlockType,
+        baseFont: NSFont,
+        color: NSColor,
+        paragraphStyle: NSParagraphStyle,
+        fontSize: Double,
+        lineSpacing: Double,
+        justified: Bool,
+        colorSchemeIsDark: Bool
+    ) -> NSAttributedString {
+        let key = Self.key(
+            for: text,
+            type: type,
+            fontSize: fontSize,
+            lineSpacing: lineSpacing,
+            justified: justified,
+            colorSchemeIsDark: colorSchemeIsDark
+        )
+        let expectedString = Self.layoutString(
+            for: text,
+            allowsInlineStyles: type.supportsInlineStyles
+        )
+        if let cached = cache.object(forKey: key), cached.string == expectedString {
+            return cached
+        }
+
+        let built = text.attributedString(
+            baseFont: baseFont,
+            color: color,
+            paragraphStyle: paragraphStyle,
+            allowsInlineStyles: type.supportsInlineStyles
+        )
+        cache.setObject(built, forKey: key, cost: built.length)
+        return built
+    }
+
+    private static func key(
+        for text: RichText,
+        type: BlockType,
+        fontSize: Double,
+        lineSpacing: Double,
+        justified: Bool,
+        colorSchemeIsDark: Bool
+    ) -> NSString {
+        var hasher = Hasher()
+        hasher.combine(text)
+        let hash = UInt64(bitPattern: Int64(hasher.finalize()))
+        let appearance = NSApp?.effectiveAppearance.name.rawValue ?? "none"
+        return "\(version)|\(hash)|\(text.utf16Count)|\(type.rawValue)|\(fontSize)|\(lineSpacing)|\(justified)|\(colorSchemeIsDark)|\(appearance)" as NSString
+    }
+
+    /// Mirrors what `RichText.attributedString` puts in the result's `string`:
+    /// inline math becomes a single attachment character. (If the math renderer
+    /// cannot rasterize an expression the builder falls back to literal text;
+    /// the verification then fails and the entry is rebuilt, which keeps that
+    /// rare case correct rather than fast.)
+    private static func layoutString(for text: RichText, allowsInlineStyles: Bool) -> String {
+        var result = ""
+        for run in text.runs {
+            if allowsInlineStyles, let latex = run.math, !latex.isEmpty {
+                result.append("\u{FFFC}")
+                continue
+            }
+            guard !run.text.isEmpty else { continue }
+            result.append(run.text)
+        }
+        return result
     }
 }

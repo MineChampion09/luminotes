@@ -6,6 +6,8 @@ struct InlineMathEditorView: View {
     let onCancel: () -> Void
 
     @State private var latex: String
+    @State private var previewTask: Task<Void, Never>?
+    @State private var isFinishing = false
     @FocusState private var fieldFocused: Bool
 
     init(
@@ -44,24 +46,20 @@ struct InlineMathEditorView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 .focused($fieldFocused)
                 .onSubmit {
-                    onSave(trimmedLatex)
+                    commit()
                 }
 
             HStack {
-                Text("Return to save")
-                    .font(.system(size: 10))
-                    .foregroundStyle(Palette.tertiaryText)
-
                 Spacer()
 
                 Button("Cancel") {
-                    onCancel()
+                    finish(onCancel)
                 }
                 .buttonStyle(.plainPointer)
                 .foregroundStyle(Palette.secondaryText)
 
                 Button("Done") {
-                    onSave(trimmedLatex)
+                    commit()
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
@@ -74,10 +72,41 @@ struct InlineMathEditorView: View {
             fieldFocused = true
         }
         .onChange(of: latex) { _, _ in
+            schedulePreviewUpdate()
+        }
+        .onDisappear {
+            // The popover can be dismissed without Save or Cancel; make sure the
+            // last typed value is applied so the visible math is up to date.
+            guard !isFinishing else { return }
+            previewTask?.cancel()
+            previewTask = nil
             onChange(trimmedLatex)
         }
         .onExitCommand {
-            onCancel()
+            finish(onCancel)
         }
+    }
+
+    /// Rasterizing the equation is expensive, so the live preview only updates
+    /// once the user pauses typing.
+    private func schedulePreviewUpdate() {
+        let latex = trimmedLatex
+        previewTask?.cancel()
+        previewTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            onChange(latex)
+        }
+    }
+
+    private func commit() {
+        finish { onSave(trimmedLatex) }
+    }
+
+    private func finish(_ action: () -> Void) {
+        isFinishing = true
+        previewTask?.cancel()
+        previewTask = nil
+        action()
     }
 }

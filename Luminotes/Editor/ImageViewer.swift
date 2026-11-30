@@ -11,7 +11,7 @@ struct ImageViewer: View {
 
     var body: some View {
         ZStack {
-            WindowGlassBackground()
+            SolidWindowBackground()
 
             ZStack(alignment: .top) {
                 ImageCanvas(image: image, zoom: $zoom, pan: $pan)

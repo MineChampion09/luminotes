@@ -22,13 +22,16 @@ struct PDFEditorView: View {
     @State private var isTextOptionsPresented = false
     @State private var isMathOptionsPresented = false
     @State private var mathEditStarted = false
+    @State private var mathLatexDraft: String?
+    @State private var mathLatexDraftBoxID: UUID?
+    @State private var mathLatexTask: Task<Void, Never>?
     @State private var undoStack: [PDFAnnotationFile] = []
     @State private var redoStack: [PDFAnnotationFile] = []
     @State private var showSaveError = false
 
     var body: some View {
         ZStack {
-            WindowGlassBackground()
+            SolidWindowBackground()
 
             ZStack(alignment: .top) {
                 if let document {
@@ -109,6 +112,19 @@ struct PDFEditorView: View {
             .allowsHitTesting(false)
         }
         .onAppear(perform: loadDocument)
+        .onChange(of: isMathOptionsPresented) { _, presented in
+            if presented {
+                mathLatexDraft = nil
+                mathLatexDraftBoxID = nil
+            } else {
+                flushMathLatexDraft()
+            }
+        }
+        .onChange(of: selectedMathBoxID) { _, _ in
+            flushMathLatexDraft()
+            mathLatexDraft = nil
+            mathLatexDraftBoxID = nil
+        }
         .alert("Could not save annotations", isPresented: $showSaveError) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -497,7 +513,7 @@ struct PDFEditorView: View {
 
                     SourceTextEditor(
                         text: Binding(
-                            get: { selectedMathBox?.latex ?? box.latex },
+                            get: { mathLatexDraft ?? selectedMathBox?.latex ?? box.latex },
                             set: { setMathLatex($0) }
                         ),
                         fontSize: 13,
@@ -510,10 +526,6 @@ struct PDFEditorView: View {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .stroke(Palette.border, lineWidth: 1)
                     )
-
-                    Text("The formula scales to fit the box. Drag or resize the box on the page.")
-                        .font(.system(size: 10))
-                        .foregroundStyle(Palette.tertiaryText)
 
                     HStack {
                         Text("Text color")
@@ -619,13 +631,45 @@ struct PDFEditorView: View {
         annotations.mathBoxes[index] = updated
     }
 
+    /// Applies the LaTeX field to the annotation once the user pauses typing.
+    /// Updating the box re-rasterizes its preview, which is too expensive to do
+    /// on every keystroke.
     private func setMathLatex(_ latex: String) {
-        guard selectedMathBox != nil else { return }
+        guard let boxID = selectedMathBoxID else { return }
         if !mathEditStarted {
             recordUndo()
             mathEditStarted = true
         }
-        updateSelectedMathBox(recordUndo: false) { $0.latex = latex }
+
+        mathLatexDraft = latex
+        mathLatexDraftBoxID = boxID
+        mathLatexTask?.cancel()
+        mathLatexTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            flushMathLatexDraft()
+        }
+    }
+
+    /// Writes the pending LaTeX draft into the annotation immediately. Targets
+    /// the box the draft belongs to so dismissing or changing selection while a
+    /// debounce is pending cannot write to the wrong box.
+    private func flushMathLatexDraft() {
+        mathLatexTask?.cancel()
+        mathLatexTask = nil
+
+        guard let boxID = mathLatexDraftBoxID,
+              let latex = mathLatexDraft else {
+            return
+        }
+        mathLatexDraft = nil
+        mathLatexDraftBoxID = nil
+
+        guard let index = annotations.mathBoxes.firstIndex(where: { $0.id == boxID }),
+              annotations.mathBoxes[index].latex != latex else {
+            return
+        }
+        annotations.mathBoxes[index].latex = latex
     }
 
     private func updateMathBox(_ updated: PDFMathBox) {
@@ -667,6 +711,7 @@ struct PDFEditorView: View {
     }
 
     private func undo() {
+        flushMathLatexDraft()
         guard let previous = undoStack.popLast() else { return }
         redoStack.append(annotations)
         annotations = previous
@@ -683,6 +728,7 @@ struct PDFEditorView: View {
     }
 
     private func redo() {
+        flushMathLatexDraft()
         guard let next = redoStack.popLast() else { return }
         undoStack.append(annotations)
         annotations = next
@@ -775,6 +821,7 @@ struct PDFEditorView: View {
     }
 
     private func save() {
+        flushMathLatexDraft()
         NSApp.keyWindow?.makeFirstResponder(nil)
 
         DispatchQueue.main.async {

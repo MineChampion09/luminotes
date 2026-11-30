@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct QuickOpenView: View {
-    @ObservedObject var viewModel: EditorViewModel
+    let viewModel: EditorViewModel
     @Binding var isPresented: Bool
 
     @State private var query = ""
@@ -146,11 +146,6 @@ struct QuickOpenView: View {
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Palette.primaryText)
 
-            Text(emptyMessage)
-                .font(.system(size: 11.5))
-                .foregroundStyle(Palette.secondaryText)
-                .multilineTextAlignment(.center)
-
             if !viewModel.isProjectOpen {
                 Button("Open Folder…") {
                     isPresented = false
@@ -200,12 +195,6 @@ struct QuickOpenView: View {
         if !viewModel.isProjectOpen { return "No project open" }
         if viewModel.projectFiles.isEmpty { return "No files in this project" }
         return "No files found"
-    }
-
-    private var emptyMessage: String {
-        if !viewModel.isProjectOpen { return "Open a folder to search its files." }
-        if viewModel.projectFiles.isEmpty { return "Add a note or asset to this folder." }
-        return "Try a different search."
     }
 
     private func moveSelection(_ delta: Int) {

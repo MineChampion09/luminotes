@@ -3,7 +3,7 @@ import PDFKit
 import SwiftUI
 
 struct PDFBlockView: View {
-    @ObservedObject var viewModel: EditorViewModel
+    let viewModel: EditorViewModel
     let block: Block
 
     @State private var document: PDFDocument?
@@ -45,7 +45,7 @@ struct PDFBlockView: View {
                 missingView
             }
         }
-        .glassPanel(cornerRadius: 8)
+        .opaquePanel(cornerRadius: 8, fill: Palette.code)
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .onAppear(perform: loadDocument)
         .onChange(of: block.pdfPath) { _, _ in loadDocument() }

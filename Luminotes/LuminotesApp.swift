@@ -3,7 +3,7 @@ import SwiftUI
 
 @main
 struct LuminotesApp: App {
-    @StateObject private var viewModel = EditorViewModel()
+    @State private var viewModel = EditorViewModel()
     @StateObject private var updater = UpdateChecker()
     @AppStorage("Luminotes.appearance") private var appearanceMode = "light"
 

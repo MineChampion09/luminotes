@@ -538,7 +538,71 @@ struct DatabaseRow: Identifiable, Equatable, Sendable {
     }()
 }
 
+/// Thread-safe cache of parsed frontmatter values for Markdown rows.
+///
+/// Entries are keyed by (file URL, project-relative path) and validated against
+/// the file's modification date, so unchanged files are never read from disk
+/// again while edited files are reparsed. Only the parsed values are cached;
+/// the surrounding `DatabaseRow` is rebuilt cheaply (and can pick up a new
+/// modification date) on every scan.
+final class DatabaseRowCache: @unchecked Sendable {
+    private struct Key: Hashable {
+        let url: URL
+        let relativePath: String
+    }
+
+    private struct Entry {
+        let modifiedAt: Date
+        let values: [String: String]
+    }
+
+    private let lock = NSLock()
+    private var entries: [Key: Entry] = [:]
+
+    func values(for url: URL, relativePath: String, modifiedAt: Date) -> [String: String]? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = entries[Key(url: url, relativePath: relativePath)],
+              entry.modifiedAt == modifiedAt else {
+            return nil
+        }
+        return entry.values
+    }
+
+    func store(
+        _ values: [String: String],
+        for url: URL,
+        relativePath: String,
+        modifiedAt: Date
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        entries[Key(url: url, relativePath: relativePath)] = Entry(
+            modifiedAt: modifiedAt,
+            values: values
+        )
+    }
+
+    func removeValues(for url: URL, relativePath: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        entries.removeValue(forKey: Key(url: url, relativePath: relativePath))
+    }
+
+    /// Drops entries for files that were deleted or renamed since the last scan
+    /// of `folderURL`. Entries for other folders are left untouched.
+    func prune(folderURL: URL, keeping urls: Set<URL>) {
+        lock.lock()
+        defer { lock.unlock() }
+        entries = entries.filter { key, _ in
+            key.url.deletingLastPathComponent() != folderURL || urls.contains(key.url)
+        }
+    }
+}
+
 enum DatabaseStore {
+    private static let rowCache = DatabaseRowCache()
+
     static func configURL(for folderURL: URL) -> URL {
         folderURL
             .appendingPathComponent(".luminotes", isDirectory: true)
@@ -637,6 +701,37 @@ enum DatabaseStore {
         projectRoot: URL,
         config: DatabaseConfig
     ) throws -> [DatabaseRow] {
+        try listRows(
+            folderURL: folderURL,
+            projectRoot: projectRoot,
+            config: config,
+            cache: rowCache
+        )
+    }
+
+    /// Loads rows away from the main actor. Directory scans and frontmatter
+    /// reads stay off the main thread; unchanged files are served from
+    /// `DatabaseRowCache` without touching the disk.
+    static func listRowsOffMain(
+        folderURL: URL,
+        projectRoot: URL,
+        config: DatabaseConfig
+    ) async -> [DatabaseRow] {
+        await Task.detached(priority: .userInitiated) {
+            (try? listRows(
+                folderURL: folderURL,
+                projectRoot: projectRoot,
+                config: config
+            )) ?? []
+        }.value
+    }
+
+    private static func listRows(
+        folderURL: URL,
+        projectRoot: URL,
+        config: DatabaseConfig,
+        cache: DatabaseRowCache
+    ) throws -> [DatabaseRow] {
         let files = try FileManager.default.contentsOfDirectory(
             at: folderURL,
             includingPropertiesForKeys: [
@@ -652,6 +747,7 @@ enum DatabaseStore {
         ]
 
         var rows: [DatabaseRow] = []
+        var cachedURLs: Set<URL> = []
         for url in files {
             let values = try? url.resourceValues(forKeys: [
                 .isRegularFileKey, .contentModificationDateKey, .creationDateKey
@@ -661,6 +757,11 @@ enum DatabaseStore {
             let isMarkdown = markdownExtensions.contains(ext)
             let isAsset = assetExtensions.contains(ext)
             guard isMarkdown || isAsset else { continue }
+            if isMarkdown {
+                // Track every Markdown file in the folder, even those the
+                // current row source hides, so pruning keeps their entries.
+                cachedURLs.insert(url)
+            }
 
             switch config.rowSource {
             case .notes where !isMarkdown: continue
@@ -669,10 +770,28 @@ enum DatabaseStore {
             }
 
             let relative = relativePath(from: projectRoot, to: url)
+            let modifiedAt = values?.contentModificationDate ?? .distantPast
             var propertyValues: [String: String] = [:]
             if isMarkdown {
-                let markdown = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-                propertyValues = frontmatterValues(from: markdown)
+                if let cached = cache.values(
+                    for: url,
+                    relativePath: relative,
+                    modifiedAt: modifiedAt
+                ) {
+                    propertyValues = cached
+                } else if let markdown = try? String(contentsOf: url, encoding: .utf8) {
+                    propertyValues = frontmatterValues(from: markdown)
+                    cache.store(
+                        propertyValues,
+                        for: url,
+                        relativePath: relative,
+                        modifiedAt: modifiedAt
+                    )
+                } else {
+                    // Never cache an unreadable file as empty; the next scan
+                    // should retry instead of serving blank values forever.
+                    cache.removeValues(for: url, relativePath: relative)
+                }
             } else {
                 propertyValues = config.assetValues[relative] ?? [:]
             }
@@ -688,11 +807,13 @@ enum DatabaseStore {
                     fileExtension: ext,
                     isMarkdown: isMarkdown,
                     createdAt: values?.creationDate ?? values?.contentModificationDate ?? .distantPast,
-                    modifiedAt: values?.contentModificationDate ?? .distantPast,
+                    modifiedAt: modifiedAt,
                     values: propertyValues
                 )
             )
         }
+
+        cache.prune(folderURL: folderURL, keeping: cachedURLs)
 
         return rows.sorted {
             $0.title.localizedStandardCompare($1.title) == .orderedAscending
@@ -707,8 +828,21 @@ enum DatabaseStore {
         guard let property = config.property(for: filter.propertyID) else {
             return true
         }
-        let raw = row.rawValue(for: property, config: config)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return matches(
+            rawValue: row.rawValue(for: property, config: config),
+            filter: filter,
+            property: property
+        )
+    }
+
+    /// Filtering against a value that was already computed for the current
+    /// render pass, so filtering does not re-evaluate formulas per row.
+    static func matches(
+        rawValue: String,
+        filter: DatabaseFilter,
+        property: DatabaseProperty?
+    ) -> Bool {
+        let raw = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let needle = filter.value
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -730,12 +864,12 @@ enum DatabaseStore {
         case .isNot:
             return raw.localizedCaseInsensitiveCompare(needle) != .orderedSame
         case .greaterThan:
-            if property.type == .number {
+            if property?.type == .number {
                 return (Double(raw) ?? 0) > (Double(needle) ?? 0)
             }
             return raw.localizedStandardCompare(needle) == .orderedDescending
         case .lessThan:
-            if property.type == .number {
+            if property?.type == .number {
                 return (Double(raw) ?? 0) < (Double(needle) ?? 0)
             }
             return raw.localizedStandardCompare(needle) == .orderedAscending
@@ -755,6 +889,7 @@ enum DatabaseStore {
             var markdown = (try? String(contentsOf: row.url, encoding: .utf8)) ?? ""
             markdown = updatingFrontmatter(markdown, values: [property.id: value])
             try markdown.write(to: row.url, atomically: true, encoding: .utf8)
+            writeCachedValues(from: markdown, for: row)
             return config
         }
 
@@ -768,6 +903,23 @@ enum DatabaseStore {
         updated.assetValues[row.relativePath] = values
         try saveConfig(updated, for: folderURL)
         return updated
+    }
+
+    /// Keeps the shared row cache in sync after an in-place frontmatter edit so
+    /// the next scan does not have to read the file back from disk.
+    private static func writeCachedValues(from markdown: String, for row: DatabaseRow) {
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey]
+        guard let modifiedAt = (try? row.url.resourceValues(forKeys: keys))?
+            .contentModificationDate else {
+            rowCache.removeValues(for: row.url, relativePath: row.relativePath)
+            return
+        }
+        rowCache.store(
+            frontmatterValues(from: markdown),
+            for: row.url,
+            relativePath: row.relativePath,
+            modifiedAt: modifiedAt
+        )
     }
 
     static func createRow(

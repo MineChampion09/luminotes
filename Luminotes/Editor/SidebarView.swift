@@ -3,40 +3,23 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct SidebarView: View {
-    @ObservedObject var viewModel: EditorViewModel
+    let viewModel: EditorViewModel
     @State private var searchText = ""
     @State private var collapsedFolders: Set<String> = []
     @State private var hasInitializedFolders = false
-
-    private var filteredFiles: [ProjectFile] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return viewModel.projectFiles }
-        return viewModel.projectFiles.filter {
-            $0.relativePath.localizedCaseInsensitiveContains(query)
-        }
-    }
+    @State private var cachedTree: [SidebarNode] = []
+    @State private var cachedFolderPaths: Set<String> = []
+    @State private var cachedFilteredFiles: [ProjectFile] = []
 
     private var isSearching: Bool {
         !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private var tree: [SidebarNode] {
-        SidebarNode.build(from: viewModel.projectFiles)
-    }
-
-    private var allFolderPaths: Set<String> {
-        var paths: Set<String> = []
-
-        func collect(_ nodes: [SidebarNode]) {
-            for node in nodes {
-                guard case .folder(_, let path, _, let children) = node else { continue }
-                paths.insert(path)
-                collect(children)
-            }
-        }
-
-        collect(tree)
-        return paths
+    private var searchTextBinding: Binding<String> {
+        Binding(
+            get: { searchText },
+            set: { updateSearchText($0) }
+        )
     }
 
     var body: some View {
@@ -60,11 +43,12 @@ struct SidebarView: View {
         }
         .frame(maxHeight: .infinity)
         .onAppear {
+            rebuildCaches()
             initializeFoldersIfNeeded()
             revealSelectedFile()
         }
         .onChange(of: viewModel.projectURL) { _, _ in
-            searchText = ""
+            updateSearchText("")
             collapsedFolders = []
             hasInitializedFolders = false
         }
@@ -72,6 +56,7 @@ struct SidebarView: View {
             revealSelectedFile()
         }
         .onChange(of: viewModel.projectFiles) { _, _ in
+            rebuildCaches()
             initializeFoldersIfNeeded()
             revealSelectedFile()
         }
@@ -168,14 +153,14 @@ struct SidebarView: View {
                 .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(Palette.tertiaryText)
 
-            TextField("Search files", text: $searchText)
+            TextField("Search files", text: searchTextBinding)
                 .textFieldStyle(.plain)
                 .font(.system(size: 11.5))
                 .foregroundStyle(Palette.primaryText)
 
             if !searchText.isEmpty {
                 Button {
-                    searchText = ""
+                    updateSearchText("")
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 10))
@@ -194,17 +179,18 @@ struct SidebarView: View {
         if viewModel.projectFiles.isEmpty {
             emptyFileView
         } else if isSearching {
-            if filteredFiles.isEmpty {
+            if cachedFilteredFiles.isEmpty {
                 noMatchesView
             } else {
                 ScrollView {
                     LazyVStack(spacing: 1) {
-                        ForEach(filteredFiles) { file in
+                        ForEach(cachedFilteredFiles) { file in
                             SidebarFileRow(
                                 viewModel: viewModel,
                                 file: file,
                                 depth: 0,
-                                showsParent: true
+                                showsParent: true,
+                                isSelected: file.isMarkdown && viewModel.selectedFileID == file.id
                             )
                         }
                     }
@@ -217,10 +203,11 @@ struct SidebarView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 1) {
-                        ForEach(tree) { node in
+                        ForEach(cachedTree) { node in
                             SidebarNodeView(
                                 viewModel: viewModel,
                                 node: node,
+                                selectedFileID: viewModel.selectedFileID,
                                 collapsedFolders: $collapsedFolders
                             )
                         }
@@ -338,17 +325,9 @@ struct SidebarView: View {
                         .foregroundStyle(Palette.secondaryText)
                 }
 
-                VStack(spacing: 5) {
-                    Text("Open a folder")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(Palette.primaryText)
-
-                    Text("Choose a folder of Markdown files to turn it into a project.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Palette.secondaryText)
-                        .multilineTextAlignment(.center)
-                        .lineSpacing(2)
-                }
+                Text("Open a folder")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Palette.primaryText)
 
                 Button {
                     viewModel.openProjectPanel()
@@ -362,11 +341,33 @@ struct SidebarView: View {
             .padding(.horizontal, 22)
 
             Spacer()
+        }
+    }
 
-            Text("Your notes stay in the folder you choose.")
-                .font(.system(size: 9.5, weight: .medium))
-                .foregroundStyle(Palette.tertiaryText)
-                .padding(.bottom, 6)
+    private func updateSearchText(_ newValue: String) {
+        guard searchText != newValue else { return }
+        searchText = newValue
+        rebuildFilteredFiles(search: newValue)
+    }
+
+    /// Rebuilds the cached file tree, folder list and search results from a single
+    /// snapshot of `viewModel.projectFiles`. Called only when that array changes (or
+    /// once on appear), instead of on every body evaluation.
+    private func rebuildCaches() {
+        let tree = SidebarNode.build(from: viewModel.projectFiles)
+        cachedTree = tree
+        cachedFolderPaths = SidebarNode.folderPaths(in: tree)
+        rebuildFilteredFiles(search: searchText)
+    }
+
+    private func rebuildFilteredFiles(search: String) {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else {
+            cachedFilteredFiles = viewModel.projectFiles
+            return
+        }
+        cachedFilteredFiles = viewModel.projectFiles.filter {
+            $0.relativePath.localizedCaseInsensitiveContains(query)
         }
     }
 
@@ -376,7 +377,7 @@ struct SidebarView: View {
               !viewModel.projectFiles.isEmpty else {
             return
         }
-        collapsedFolders = allFolderPaths
+        collapsedFolders = cachedFolderPaths
         hasInitializedFolders = true
     }
 
@@ -410,6 +411,21 @@ private enum SidebarNode: Identifiable {
         build(files: files, prefix: "", depth: 0)
     }
 
+    static func folderPaths(in nodes: [SidebarNode]) -> Set<String> {
+        var paths: Set<String> = []
+
+        func collect(_ nodes: [SidebarNode]) {
+            for node in nodes {
+                guard case .folder(_, let path, _, let children) = node else { continue }
+                paths.insert(path)
+                collect(children)
+            }
+        }
+
+        collect(nodes)
+        return paths
+    }
+
     private static func build(files: [ProjectFile], prefix: String, depth: Int) -> [SidebarNode] {
         var directFiles: [ProjectFile] = []
         var folderGroups: [String: [ProjectFile]] = [:]
@@ -429,28 +445,77 @@ private enum SidebarNode: Identifiable {
         }
 
         let folders = folderGroups.keys
-            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-            .map { name -> SidebarNode in
-                let path = prefix.isEmpty ? name : "\(prefix)/\(name)"
+            .map { (name: $0, sortKey: SidebarSortKey($0)) }
+            .sorted { $0.sortKey < $1.sortKey }
+            .map { entry -> SidebarNode in
+                let path = prefix.isEmpty ? entry.name : "\(prefix)/\(entry.name)"
                 return .folder(
-                    name: name,
+                    name: entry.name,
                     path: path,
                     depth: depth,
-                    children: build(files: folderGroups[name] ?? [], prefix: path, depth: depth + 1)
+                    children: build(files: folderGroups[entry.name] ?? [], prefix: path, depth: depth + 1)
                 )
             }
 
         let files = directFiles
-            .sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
-            .map { SidebarNode.file($0, depth: depth) }
+            .map { (file: $0, sortKey: SidebarSortKey($0.displayName)) }
+            .sorted { $0.sortKey < $1.sortKey }
+            .map { SidebarNode.file($0.file, depth: depth) }
 
         return folders + files
     }
 }
 
+/// Precomputed, Finder-style sort key that mirrors the ordering of
+/// `localizedStandardCompare` (case-, diacritic- and width-insensitive, numeric-aware)
+/// without running ICU collation on every comparison. Numeric runs are zero-padded so
+/// plain string comparison keeps "Note 2" before "Note 10".
+private struct SidebarSortKey: Comparable {
+    private let value: String
+
+    init(_ rawValue: String) {
+        let folded = rawValue.folding(
+            options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
+            locale: .current
+        )
+
+        var normalized = ""
+        var digits = ""
+
+        for character in folded {
+            if character.isASCII && character.isNumber {
+                digits.append(character)
+                continue
+            }
+
+            if !digits.isEmpty {
+                normalized += Self.padded(digits)
+                digits.removeAll(keepingCapacity: true)
+            }
+            normalized.append(character)
+        }
+
+        if !digits.isEmpty {
+            normalized += Self.padded(digits)
+        }
+
+        value = normalized
+    }
+
+    static func < (lhs: SidebarSortKey, rhs: SidebarSortKey) -> Bool {
+        lhs.value < rhs.value
+    }
+
+    private static func padded(_ digits: String) -> String {
+        guard digits.count < 16 else { return digits }
+        return String(repeating: "0", count: 16 - digits.count) + digits
+    }
+}
+
 private struct SidebarNodeView: View {
-    @ObservedObject var viewModel: EditorViewModel
+    let viewModel: EditorViewModel
     let node: SidebarNode
+    let selectedFileID: String?
     @Binding var collapsedFolders: Set<String>
 
     var body: some View {
@@ -473,6 +538,7 @@ private struct SidebarNodeView: View {
                     SidebarNodeView(
                         viewModel: viewModel,
                         node: child,
+                        selectedFileID: selectedFileID,
                         collapsedFolders: $collapsedFolders
                     )
                 }
@@ -483,7 +549,8 @@ private struct SidebarNodeView: View {
                 viewModel: viewModel,
                 file: file,
                 depth: depth,
-                showsParent: false
+                showsParent: false,
+                isSelected: file.isMarkdown && selectedFileID == file.id
             )
         }
     }
@@ -531,15 +598,12 @@ private struct SidebarFolderRow: View {
 }
 
 private struct SidebarFileRow: View {
-    @ObservedObject var viewModel: EditorViewModel
+    let viewModel: EditorViewModel
     let file: ProjectFile
     let depth: Int
     let showsParent: Bool
+    let isSelected: Bool
     @State private var isHovering = false
-
-    private var isSelected: Bool {
-        file.isMarkdown && viewModel.selectedFileID == file.id
-    }
 
     var body: some View {
         HStack(spacing: 0) {

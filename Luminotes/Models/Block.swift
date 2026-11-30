@@ -320,52 +320,6 @@ struct Note: Identifiable, Codable, Equatable, Sendable {
     }
 
     static var welcome: Note {
-        let callout = Block(
-            type: .callout,
-            text: RichText(runs: [
-                RichText.Run(text: "Select text and press ⌘B, ⌘I, or ⌘E to style it — or just type Markdown like "),
-                RichText.Run(text: "this", bold: true),
-                RichText.Run(text: ".")
-            ]),
-            calloutIcon: "💡"
-        )
-        let code = Block(
-            type: .code,
-            text: RichText("let blocks = note.blocks\n    .filter { !$0.text.isEmpty }"),
-            codeLanguage: "Swift"
-        )
-        let table = Block(
-            type: .table,
-            table: TableData(rows: [
-                ["Block", "What it does"],
-                ["/h1", "Large heading"],
-                ["/todo", "Task with a checkbox"],
-                ["/table", "Simple table"]
-            ])
-        )
-
-        return Note(
-            title: "Welcome to Luminotes",
-            blocks: [
-                Block(text: RichText("A quiet, block-based place to think. Everything on this page is a block — write, rearrange, and shape it as you go. Open a folder from the sidebar to edit a collection of Markdown files in place.")),
-                Block(type: .heading2, text: RichText("Try it out")),
-                Block(type: .bulletedList, text: RichText("Type / anywhere for the block menu")),
-                Block(type: .bulletedList, text: RichText("Type /math for a LaTeX equation")),
-                Block(type: .bulletedList, text: RichText("Drag the handle on the left to move a block")),
-                Block(type: .todo, text: RichText("Press ⌘O to open a folder as a project")),
-                Block(type: .todo, text: RichText("Press ⌘N for a fresh note")),
-                Block(type: .todo, text: RichText("Open the Format menu to turn a block into something else")),
-                callout,
-                Block(type: .divider),
-                Block(type: .heading2, text: RichText("Markdown, all the way down")),
-                Block(text: RichText("Luminotes understands Markdown shortcuts as you type: # for a heading, - for a list, [] for a to-do, > for a toggle, and \" for a quote.")),
-                Block(type: .quote, text: RichText("The best tools disappear while you are thinking.")),
-                code,
-                table,
-                Block(type: .heading3, text: RichText("Keep going")),
-                Block(text: RichText("This scratch note is saved automatically. Open a Markdown project and every change is written back to its file.")),
-                Block()
-            ]
-        )
+        Note(title: "Welcome to Luminotes")
     }
 }

@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 struct SettingsView: View {
-    @ObservedObject var viewModel: EditorViewModel
+    let viewModel: EditorViewModel
     @ObservedObject var updater: UpdateChecker
     @AppStorage("Luminotes.appearance") private var appearance = "light"
     @AppStorage("Luminotes.justifyText") private var justifyText = true
@@ -116,10 +116,6 @@ struct SettingsView: View {
                     "Check for updates automatically",
                     isOn: $updater.automaticallyChecksForUpdates
                 )
-
-                Text("Your settings are stored outside the app and persist across updates.")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(Palette.tertiaryText)
             }
 
             Section("Project") {
@@ -147,9 +143,6 @@ struct SettingsView: View {
 
             Section {
                 HStack {
-                    Text("Changes apply immediately.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Palette.tertiaryText)
                     Spacer()
                     Button("Reset to Defaults") {
                         resetToDefaults()
@@ -194,7 +187,6 @@ struct SettingsView: View {
         let panel = NSOpenPanel()
         panel.title = "Choose Attachment Folder"
         panel.prompt = "Choose"
-        panel.message = "Files dropped into a note will be copied here."
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false

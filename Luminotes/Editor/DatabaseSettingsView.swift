@@ -166,7 +166,7 @@ struct DatabaseSettingsView: View {
 
     private var propertiesTab: some View {
         VStack(alignment: .leading, spacing: 14) {
-            sectionTitle("Properties", subtitle: "Choose which properties this view shows.")
+            sectionTitle("Properties")
 
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(spacing: 0) {
@@ -403,10 +403,7 @@ struct DatabaseSettingsView: View {
 
     private var filterTab: some View {
         VStack(alignment: .leading, spacing: 14) {
-            sectionTitle(
-                "Filters",
-                subtitle: "Rows must match every filter in this view."
-            )
+            sectionTitle("Filters")
 
             if view.filters.isEmpty {
                 emptyHint("No filters yet.", icon: "line.3.horizontal.decrease.circle")
@@ -599,10 +596,7 @@ struct DatabaseSettingsView: View {
 
     private var sortTab: some View {
         VStack(alignment: .leading, spacing: 14) {
-            sectionTitle(
-                "Sort",
-                subtitle: "Sorts apply in order, top to bottom."
-            )
+            sectionTitle("Sort")
 
             if view.sorts.isEmpty {
                 emptyHint("No sorts yet.", icon: "arrow.up.arrow.down")
@@ -704,10 +698,7 @@ struct DatabaseSettingsView: View {
 
     private var groupTab: some View {
         VStack(alignment: .leading, spacing: 14) {
-            sectionTitle(
-                "Group",
-                subtitle: "Group board columns and list sections by a select property."
-            )
+            sectionTitle("Group")
 
             Picker("Group by", selection: Binding(
                 get: { view.groupPropertyID ?? "" },
@@ -744,10 +735,7 @@ struct DatabaseSettingsView: View {
 
     private var layoutTab: some View {
         VStack(alignment: .leading, spacing: 14) {
-            sectionTitle(
-                "Layout",
-                subtitle: "Choose how this view displays rows."
-            )
+            sectionTitle("Layout")
 
             Picker("View", selection: Binding(
                 get: { view.layout },
@@ -774,11 +762,6 @@ struct DatabaseSettingsView: View {
                     commit()
                 }
             ))
-
-            Text("Keep this view at a fixed height and scroll inside it instead of expanding the note.")
-                .font(.system(size: 10.5))
-                .foregroundStyle(Palette.tertiaryText)
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -786,10 +769,7 @@ struct DatabaseSettingsView: View {
 
     private var rowsTab: some View {
         VStack(alignment: .leading, spacing: 14) {
-            sectionTitle(
-                "Rows",
-                subtitle: "Choose which files in this folder become database rows."
-            )
+            sectionTitle("Rows")
 
             Picker("Row source", selection: Binding(
                 get: { draft.rowSource },
@@ -805,11 +785,6 @@ struct DatabaseSettingsView: View {
             .pickerStyle(.radioGroup)
             .pointingHandCursor()
 
-            Text(rowSourceDescription)
-                .font(.system(size: 10.5))
-                .foregroundStyle(Palette.tertiaryText)
-                .fixedSize(horizontal: false, vertical: true)
-
             Divider().overlay(Palette.border)
 
             VStack(alignment: .leading, spacing: 5) {
@@ -820,21 +795,7 @@ struct DatabaseSettingsView: View {
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(Palette.tertiaryText)
                     .textSelection(.enabled)
-                Text("Schema and views are stored in .luminotes/database.json.")
-                    .font(.system(size: 10))
-                    .foregroundStyle(Palette.tertiaryText)
             }
-        }
-    }
-
-    private var rowSourceDescription: String {
-        switch draft.rowSource {
-        case .notes:
-            return "Markdown notes in the folder become rows. Assets stay in the sidebar."
-        case .assets:
-            return "PDFs and images in the folder become rows. Notes stay in the sidebar."
-        case .all:
-            return "Every note, PDF, and image directly inside the folder becomes a row."
         }
     }
 
@@ -842,9 +803,6 @@ struct DatabaseSettingsView: View {
 
     private var footer: some View {
         HStack {
-            Text("Changes apply immediately.")
-                .font(.system(size: 10))
-                .foregroundStyle(Palette.tertiaryText)
             Spacer()
             Button("Done") {
                 commit()
@@ -859,14 +817,9 @@ struct DatabaseSettingsView: View {
 
     // MARK: - Helpers
 
-    private func sectionTitle(_ title: String, subtitle: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(.system(size: 13, weight: .semibold))
-            Text(subtitle)
-                .font(.system(size: 10.5))
-                .foregroundStyle(Palette.tertiaryText)
-        }
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 13, weight: .semibold))
     }
 
     private func emptyHint(_ text: String, icon: String) -> some View {

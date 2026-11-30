@@ -6,20 +6,24 @@ struct BlockRowView: View, Equatable {
     let viewModel: EditorViewModel
     let block: Block
     let number: Int?
-    var tracksFrame = true
-    let isMenuOpen: Bool
+    let slashMenu: SlashMenuState?
     let dropBefore: Bool
     let focusRequest: FocusRequest?
+    let isBlockSelected: Bool
 
     @State private var isHovering = false
+
+    private var isMenuOpen: Bool {
+        slashMenu != nil
+    }
 
     static func == (lhs: BlockRowView, rhs: BlockRowView) -> Bool {
         lhs.block == rhs.block &&
             lhs.number == rhs.number &&
-            lhs.tracksFrame == rhs.tracksFrame &&
-            lhs.isMenuOpen == rhs.isMenuOpen &&
+            lhs.slashMenu == rhs.slashMenu &&
             lhs.dropBefore == rhs.dropBefore &&
             lhs.focusRequest == rhs.focusRequest &&
+            lhs.isBlockSelected == rhs.isBlockSelected &&
             lhs.viewModel === rhs.viewModel
     }
 
@@ -51,14 +55,12 @@ struct BlockRowView: View, Equatable {
                     .transition(.opacity)
             }
         }
+        .background(BlockFrameReporter(blockID: block.id))
         .background {
-            if tracksFrame {
-                GeometryReader { proxy in
-                    Color.clear.preference(
-                        key: BlockFramePreferenceKey.self,
-                        value: [block.id: proxy.frame(in: .named("EditorViewport"))]
-                    )
-                }
+            if isBlockSelected {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.12))
+                    .padding(.horizontal, 4)
             }
         }
         .contextMenu {
@@ -155,22 +157,34 @@ struct BlockRowView: View, Equatable {
                 if block.type == .table {
                     TableOptionsMenu(viewModel: viewModel, block: block)
                 }
+            }
 
-                SixDotHandle()
+            SixDotHandle()
                     .frame(width: 16, height: 24)
                     .contentShape(Rectangle())
                     .onDrag {
-                        NSItemProvider(object: block.id.uuidString as NSString)
+                        let ids = viewModel.dragBlockIDs(from: block.id)
+                        if ids.count <= 1 {
+                            viewModel.clearBlockSelection()
+                        }
+                        return NSItemProvider(
+                            object: ids.map(\.uuidString).joined(separator: ",") as NSString
+                        )
                     } preview: {
+                        let dragIDs = viewModel.dragBlockIDs(from: block.id)
                         HStack(spacing: 7) {
-                            Image(systemName: block.type.icon)
+                            Image(systemName: dragIDs.count > 1 ? "square.stack.3d.up" : block.type.icon)
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(Palette.secondaryText)
-                            Text(block.text.plainText.isEmpty ? block.type.title : block.text.plainText)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(Palette.primaryText)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
+                            Text(
+                                dragIDs.count > 1
+                                    ? "\(dragIDs.count) blocks"
+                                    : (block.text.plainText.isEmpty ? block.type.title : block.text.plainText)
+                            )
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Palette.primaryText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                         }
                         .frame(maxWidth: 320, alignment: .leading)
                         .padding(.horizontal, 10)
@@ -185,7 +199,8 @@ struct BlockRowView: View, Equatable {
                     }
                     .openHandCursor()
                     .help("Drag to move")
-            }
+                    .opacity(isHovering || isMenuOpen ? 1 : 0)
+                    .allowsHitTesting(isHovering || isMenuOpen)
         }
     }
 
@@ -273,7 +288,8 @@ struct BlockRowView: View, Equatable {
     @ViewBuilder
     private var calloutBackground: some View {
         if block.type == .callout {
-            GlassSurface(cornerRadius: 8)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Palette.callout)
         }
     }
 
@@ -353,7 +369,7 @@ private struct DividerBlockView: View {
 }
 
 private struct CodeBlockView: View {
-    @ObservedObject var viewModel: EditorViewModel
+    let viewModel: EditorViewModel
     let block: Block
     let focusRequest: FocusRequest?
     @State private var isHovering = false
@@ -426,7 +442,7 @@ private struct CodeBlockView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 2)
         }
-        .glassPanel(cornerRadius: 8)
+        .opaquePanel(cornerRadius: 8, fill: Palette.code)
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .onHover { hovering in
             withAnimation(.easeOut(duration: 0.1)) {
@@ -437,11 +453,12 @@ private struct CodeBlockView: View {
 }
 
 private struct ImageBlockView: View {
-    @ObservedObject var viewModel: EditorViewModel
+    let viewModel: EditorViewModel
     let block: Block
     @State private var image: NSImage?
     @State private var isViewingImage = false
     @State private var loadToken = UUID()
+    @State private var resolvedURL: URL?
 
     private static let imageCache: NSCache<NSURL, NSImage> = {
         let cache = NSCache<NSURL, NSImage>()
@@ -459,14 +476,19 @@ private struct ImageBlockView: View {
 
             imageContent
         }
-        .glassPanel(cornerRadius: 8)
+        .opaquePanel(cornerRadius: 8, fill: Palette.code)
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .onAppear(perform: loadImage)
+        .onAppear(perform: reloadImage)
         .onChange(of: block.imageAsset) { _, _ in
-            loadImage()
+            reloadImage()
         }
         .onChange(of: block.imagePath) { _, _ in
-            loadImage()
+            reloadImage()
+        }
+        .onChange(of: viewModel.projectFiles) { _, _ in
+            // The view model's lookup cache is cleared when project files
+            // refresh, so a previously unresolved path may now resolve.
+            reloadImage()
         }
         .onDisappear {
             loadToken = UUID()
@@ -550,7 +572,7 @@ private struct ImageBlockView: View {
     }
 
     private var imageTitle: String {
-        viewModel.imageURL(for: block)?.lastPathComponent ?? "Image"
+        resolvedURL?.lastPathComponent ?? "Image"
     }
 
     private func headerButton(
@@ -569,11 +591,19 @@ private struct ImageBlockView: View {
         .help(help)
     }
 
-    private func loadImage() {
+    /// Resolve the URL once per appearance/change instead of on every body
+    /// pass, then load the image from the resolved location.
+    private func reloadImage() {
+        let url = viewModel.imageURL(for: block)
+        resolvedURL = url
+        loadImage(from: url)
+    }
+
+    private func loadImage(from url: URL?) {
         let token = UUID()
         loadToken = token
 
-        guard let url = viewModel.imageURL(for: block) else {
+        guard let url else {
             image = nil
             return
         }
@@ -604,12 +634,48 @@ private enum TableLayoutMode: String {
     case fitContent
 }
 
+/// Memoizes `.fitContent` column widths. Measuring every cell with
+/// `NSString.size(withAttributes:)` on each body pass is expensive, so keep the
+/// last result keyed by the table content and the available width.
+private final class TableColumnWidthCache {
+    private var table: TableData?
+    private var columns = 0
+    private var usableWidth: CGFloat = 0
+    private var widths: [CGFloat]?
+
+    func cachedWidths(
+        for table: TableData,
+        columns: Int,
+        usableWidth: CGFloat
+    ) -> [CGFloat]? {
+        guard self.table == table,
+              self.columns == columns,
+              self.usableWidth == usableWidth else {
+            return nil
+        }
+        return widths
+    }
+
+    func store(
+        _ widths: [CGFloat],
+        for table: TableData,
+        columns: Int,
+        usableWidth: CGFloat
+    ) {
+        self.table = table
+        self.columns = columns
+        self.usableWidth = usableWidth
+        self.widths = widths
+    }
+}
+
 private struct TableBlockView: View {
-    @ObservedObject var viewModel: EditorViewModel
+    let viewModel: EditorViewModel
     let block: Block
 
     @AppStorage("Luminotes.tableLayoutMode") private var layoutMode: TableLayoutMode = .fillWidth
     @State private var availableWidth: CGFloat = 0
+    @State private var widthCache = TableColumnWidthCache()
 
     private var table: TableData {
         block.table ?? TableData()
@@ -636,7 +702,17 @@ private struct TableBlockView: View {
             return Array(repeating: width, count: count)
 
         case .fitContent:
-            return (0..<count).map { column in
+            let table = table
+            let usableWidth = usableWidth
+            if let cached = widthCache.cachedWidths(
+                for: table,
+                columns: count,
+                usableWidth: usableWidth
+            ) {
+                return cached
+            }
+
+            let widths = (0..<count).map { column in
                 let contentWidth = table.rows.enumerated().reduce(CGFloat(0)) { result, entry in
                     let (row, cells) = entry
                     let text = column < cells.count ? cells[column] : ""
@@ -652,6 +728,8 @@ private struct TableBlockView: View {
                 }
                 return min(max(contentWidth + 28, 96), usableWidth)
             }
+            widthCache.store(widths, for: table, columns: count, usableWidth: usableWidth)
+            return widths
         }
     }
 
@@ -689,7 +767,7 @@ private struct TableBlockView: View {
                         }
                     }
                 }
-                .glassPanel(cornerRadius: 6)
+                .opaquePanel(cornerRadius: 6)
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
             .background(
@@ -810,8 +888,20 @@ private struct MathCellRenderedText: NSViewRepresentable {
         return textView
     }
 
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     func updateNSView(_ textView: NSTextView, context: Context) {
-        textView.textStorage?.setAttributedString(makeAttributedString())
+        let attributed = makeAttributedString()
+        // Setting the whole storage invalidates layout and display, so only do
+        // it when the attributed string actually changed. Comparing the string
+        // itself keeps theme/color-scheme updates (new cache key, new string)
+        // applying while skipping the repeated no-op passes.
+        if context.coordinator.lastAttributed?.isEqual(attributed) != true {
+            textView.textStorage?.setAttributedString(attributed)
+            context.coordinator.lastAttributed = attributed
+        }
         textView.textColor = .luminotesPrimaryText
     }
 
@@ -866,10 +956,14 @@ private struct MathCellRenderedText: NSViewRepresentable {
         Self.attributedCache.setObject(attributed, forKey: cacheKey)
         return attributed
     }
+
+    final class Coordinator {
+        var lastAttributed: NSAttributedString?
+    }
 }
 
 private struct TableOptionsMenu: View {
-    @ObservedObject var viewModel: EditorViewModel
+    let viewModel: EditorViewModel
     let block: Block
     @AppStorage("Luminotes.tableLayoutMode") private var layoutMode: TableLayoutMode = .fillWidth
 
@@ -967,10 +1061,108 @@ private struct TableWidthPreferenceKey: PreferenceKey {
 }
 
 
-struct BlockFramePreferenceKey: PreferenceKey {
-    static var defaultValue: [UUID: CGRect] = [:]
+/// Tracks the window-space frame of every realized block row without
+/// publishing SwiftUI state. This is used for shift-click and drag selection,
+/// where the row under the pointer must be known even when it is not a text
+/// block with an `NSTextView`.
+@MainActor
+final class BlockFrameRegistry {
+    static let shared = BlockFrameRegistry()
 
-    static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
-        value.merge(nextValue(), uniquingKeysWith: { $1 })
+    private struct WeakView {
+        weak var view: NSView?
+    }
+
+    private var views: [UUID: WeakView] = [:]
+
+    func register(_ blockID: UUID, view: NSView) {
+        views[blockID] = WeakView(view: view)
+    }
+
+    func unregister(_ blockID: UUID, view: NSView) {
+        if views[blockID]?.view === view {
+            views.removeValue(forKey: blockID)
+        }
+    }
+
+    func blockID(at point: NSPoint, in window: NSWindow, nearest: Bool) -> UUID? {
+        blockHit(at: point, in: window, nearest: nearest)?.id
+    }
+
+    func blockHit(
+        at point: NSPoint,
+        in window: NSWindow,
+        nearest: Bool
+    ) -> (id: UUID, rect: CGRect)? {
+        var hits: [(id: UUID, rect: CGRect)] = []
+
+        for (id, reference) in views {
+            guard let view = reference.view,
+                  view.window === window,
+                  !view.isHiddenOrHasHiddenAncestor else {
+                continue
+            }
+            let rect = view.convert(view.bounds, to: nil)
+            if rect.width > 0, rect.height > 0 {
+                hits.append((id, rect))
+            }
+        }
+
+        guard !hits.isEmpty else { return nil }
+        if let exact = hits.first(where: { $0.rect.contains(point) }) {
+            return (exact.id, exact.rect)
+        }
+        guard nearest else { return nil }
+
+        return hits.min { lhs, rhs in
+            distanceSquared(from: point, to: lhs.rect) <
+                distanceSquared(from: point, to: rhs.rect)
+        }
+    }
+
+    private func distanceSquared(from point: NSPoint, to rect: CGRect) -> CGFloat {
+        let dx = max(rect.minX - point.x, 0, point.x - rect.maxX)
+        let dy = max(rect.minY - point.y, 0, point.y - rect.maxY)
+        return dx * dx + dy * dy
+    }
+}
+
+struct BlockFrameReporter: NSViewRepresentable {
+    let blockID: UUID
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> ReporterView {
+        let view = ReporterView()
+        view.blockID = blockID
+        BlockFrameRegistry.shared.register(blockID, view: view)
+        return view
+    }
+
+    func updateNSView(_ view: ReporterView, context: Context) {
+        guard view.blockID != blockID else { return }
+        if let oldID = view.blockID {
+            BlockFrameRegistry.shared.unregister(oldID, view: view)
+        }
+        view.blockID = blockID
+        BlockFrameRegistry.shared.register(blockID, view: view)
+    }
+
+    static func dismantleNSView(_ view: ReporterView, coordinator: Coordinator) {
+        if let blockID = view.blockID {
+            BlockFrameRegistry.shared.unregister(blockID, view: view)
+        }
+    }
+
+    final class Coordinator {}
+
+    final class ReporterView: NSView {
+        var blockID: UUID?
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            nil
+        }
     }
 }

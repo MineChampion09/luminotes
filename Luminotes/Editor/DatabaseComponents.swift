@@ -14,7 +14,7 @@ struct DatabaseOptionPill: View {
             .lineLimit(1)
             .padding(.horizontal, compact ? 6 : 7)
             .padding(.vertical, compact ? 1.5 : 2)
-            .glassPanel(cornerRadius: 999)
+            .opaquePanel(cornerRadius: 999, fill: Palette.code)
     }
 }
 
@@ -209,9 +209,9 @@ struct DatabaseFilterChip: View {
         .foregroundStyle(Palette.secondaryText)
         .padding(.horizontal, 8)
         .frame(height: 22)
-        .glassPanel(
+        .opaquePanel(
             cornerRadius: 999,
-            tint: isHovering ? Palette.selection : nil
+            fill: isHovering ? Palette.selection : Palette.code
         )
         .onHover { isHovering = $0 }
     }
@@ -242,9 +242,9 @@ struct DatabaseSortChip: View {
         .foregroundStyle(Palette.secondaryText)
         .padding(.horizontal, 8)
         .frame(height: 22)
-        .glassPanel(
+        .opaquePanel(
             cornerRadius: 999,
-            tint: isHovering ? Palette.selection : nil
+            fill: isHovering ? Palette.selection : Palette.code
         )
         .onHover { isHovering = $0 }
     }
@@ -275,9 +275,9 @@ struct DatabaseGroupChip: View {
         .foregroundStyle(Palette.secondaryText)
         .padding(.horizontal, 8)
         .frame(height: 22)
-        .glassPanel(
+        .opaquePanel(
             cornerRadius: 999,
-            tint: isHovering ? Palette.selection : nil
+            fill: isHovering ? Palette.selection : Palette.code
         )
         .onHover { isHovering = $0 }
     }
@@ -629,7 +629,7 @@ struct DatabaseCellView: View {
 /// database row can be edited from its own page instead of only from the
 /// embedded database block.
 struct NoteDatabasePropertiesView: View {
-    @ObservedObject var viewModel: EditorViewModel
+    let viewModel: EditorViewModel
     let fileURL: URL
 
     @State private var config: DatabaseConfig?
@@ -687,7 +687,7 @@ struct NoteDatabasePropertiesView: View {
                     }
                 }
                 .padding(12)
-                .glassPanel(cornerRadius: 10)
+                .opaquePanel(cornerRadius: 10)
                 .padding(.horizontal, 66)
                 .padding(.bottom, 14)
             }

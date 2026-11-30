@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct SlashCommandMenuView: View {
-    @ObservedObject var viewModel: EditorViewModel
+    let viewModel: EditorViewModel
     let menu: SlashMenuState
     let maxContentHeight: CGFloat
     @State private var hoveredID: String?
@@ -19,7 +19,7 @@ struct SlashCommandMenuView: View {
             lastGroup = command.group
         }
 
-        return 8 + CGFloat(commands.count) * 40 + CGFloat(groupCount) * 22
+        return 8 + CGFloat(commands.count) * 34 + CGFloat(groupCount) * 22
     }
 
     private var commands: [SlashCommand] {
@@ -137,11 +137,6 @@ struct SlashCommandMenuView: View {
             Text("No blocks found")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(Palette.secondaryText)
-            if !menu.query.isEmpty {
-                Text("Try /text, /h1, /todo, or /table")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(Palette.tertiaryText)
-            }
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 28)
@@ -160,15 +155,9 @@ struct SlashCommandMenuView: View {
                     .foregroundStyle(isSelected ? Palette.primaryText : Palette.secondaryText)
                     .frame(width: 20, alignment: .center)
 
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(command.title)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(Palette.primaryText)
-                    Text(command.subtitle)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(Palette.tertiaryText)
-                        .lineLimit(1)
-                }
+                Text(command.title)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(Palette.primaryText)
 
                 Spacer(minLength: 8)
 
@@ -179,7 +168,7 @@ struct SlashCommandMenuView: View {
                 }
             }
             .padding(.horizontal, 8)
-            .frame(height: 38)
+            .frame(height: 32)
             .contentShape(Rectangle())
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)

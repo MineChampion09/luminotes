@@ -3,12 +3,14 @@ import SwiftUI
 import WebKit
 
 struct MermaidBlockView: View {
-    @ObservedObject var viewModel: EditorViewModel
+    let viewModel: EditorViewModel
     let block: Block
 
     @State private var isEditing = false
     @State private var draft = ""
     @State private var diagramHeight: CGFloat = 150
+    @State private var diagramImage: NSImage?
+    @State private var displayWidth: CGFloat = 0
     @State private var didAutoEdit = false
     @Environment(\.colorScheme) private var colorScheme
 
@@ -28,6 +30,18 @@ struct MermaidBlockView: View {
         colorScheme == .dark ? .dark : .light
     }
 
+    private var renderKey: MermaidRenderKey {
+        MermaidRenderKey(
+            source: displayedSource,
+            theme: theme,
+            width: displayWidth > 0 ? displayWidth : 640
+        )
+    }
+
+    private var renderTaskID: MermaidRenderTaskID {
+        MermaidRenderTaskID(key: renderKey, widthIsMeasured: displayWidth > 0)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             header
@@ -38,7 +52,7 @@ struct MermaidBlockView: View {
 
             content
         }
-        .glassPanel(cornerRadius: 8)
+        .opaquePanel(cornerRadius: 8, fill: Palette.code)
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .popover(isPresented: $isEditing, arrowEdge: .bottom) {
             editorPopover
@@ -100,22 +114,97 @@ struct MermaidBlockView: View {
             }
             .buttonStyle(.plainPointer)
         } else {
-            MermaidWebView(
-                source: displayedSource,
-                theme: theme,
-                height: $diagramHeight
-            )
-            .frame(height: diagramHeight)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .overlay {
+            diagramContent
+                .frame(height: diagramHeight)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .overlay {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            beginEditing()
+                        }
+                }
+                .help("Click to edit Mermaid source")
+                .task(id: renderTaskID) {
+                    await renderDisplayedDiagram()
+                }
+        }
+    }
+
+    private var diagramContent: some View {
+        Group {
+            if let diagramImage {
+                Image(nsImage: diagramImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity)
+            } else {
+                // Keep the previous estimated height while the first snapshot
+                // for this key is being produced.
                 Color.clear
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        beginEditing()
-                    }
             }
-            .help("Click to edit Mermaid source")
+        }
+        .frame(maxWidth: .infinity)
+        .background {
+            GeometryReader { proxy in
+                Color.clear
+                    .preference(
+                        key: MermaidWidthPreferenceKey.self,
+                        value: proxy.size.width
+                    )
+            }
+        }
+        .onPreferenceChange(MermaidWidthPreferenceKey.self) { width in
+            guard width > 0, abs(displayWidth - width) > 0.5 else { return }
+            displayWidth = width
+        }
+    }
+
+    @MainActor
+    private func renderDisplayedDiagram() async {
+        // The width preference lands during the first layout pass. Wait for it
+        // so the (expensive) initial render is done at the real width.
+        guard displayWidth > 0 else { return }
+
+        if isEditing {
+            // The live preview follows `draft`; debounce it so typing does not
+            // queue a Mermaid render for every keystroke.
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled else { return }
+        }
+
+        let key = renderKey
+        guard !key.source.isEmpty else { return }
+
+        if let cached = MermaidRenderService.shared.cachedRender(
+            source: key.source,
+            theme: key.theme,
+            width: key.width
+        ) {
+            guard !Task.isCancelled else { return }
+            apply(cached)
+            return
+        }
+
+        guard let result = await MermaidRenderService.shared.render(
+            source: key.source,
+            theme: key.theme,
+            width: key.width
+        ) else {
+            return
+        }
+        // The row may have scrolled away, or the source/theme/width may have
+        // changed while the shared renderer was busy. Never apply stale output.
+        guard !Task.isCancelled else { return }
+        apply(result)
+    }
+
+    private func apply(_ result: (image: NSImage, height: CGFloat)) {
+        diagramImage = result.image
+        if abs(diagramHeight - result.height) > 0.5 {
+            diagramHeight = result.height
         }
     }
 
@@ -139,9 +228,6 @@ struct MermaidBlockView: View {
                 )
 
             HStack {
-                Text("Changes update live · press Done to save")
-                    .font(.system(size: 10))
-                    .foregroundStyle(Palette.tertiaryText)
                 Spacer()
                 Button("Cancel") {
                     isEditing = false
@@ -174,140 +260,23 @@ struct MermaidBlockView: View {
     }
 }
 
-private enum MermaidTheme: String {
-    case light
-    case dark
+private struct MermaidWidthPreferenceKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 { value = next }
+    }
 }
 
-private struct MermaidWebView: NSViewRepresentable {
-    let source: String
-    let theme: MermaidTheme
-    @Binding var height: CGFloat
+private struct MermaidRenderTaskID: Hashable {
+    let key: MermaidRenderKey
+    let widthIsMeasured: Bool
+}
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(self)
-    }
-
-    func makeNSView(context: Context) -> WKWebView {
-        let configuration = WKWebViewConfiguration()
-        configuration.defaultWebpagePreferences.allowsContentJavaScript = true
-        configuration.userContentController.add(context.coordinator, name: "pele")
-
-        let webView = WKWebView(frame: .zero, configuration: configuration)
-        webView.navigationDelegate = context.coordinator
-        webView.allowsMagnification = false
-        webView.setValue(false, forKey: "drawsBackground")
-        webView.underPageBackgroundColor = .clear
-
-        context.coordinator.webView = webView
-        context.coordinator.configure(webView)
-
-        if let html = MermaidPage.html {
-            webView.loadHTMLString(html, baseURL: nil)
-        } else {
-            webView.loadHTMLString(MermaidPage.missingLibraryHTML, baseURL: nil)
-        }
-
-        return webView
-    }
-
-    func updateNSView(_ webView: WKWebView, context: Context) {
-        context.coordinator.parent = self
-        context.coordinator.configure(webView)
-        context.coordinator.renderIfNeeded()
-    }
-
-    static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: "pele")
-        webView.stopLoading()
-        coordinator.webView = nil
-    }
-
-    final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
-        var parent: MermaidWebView
-        weak var webView: WKWebView?
-
-        private var isLoaded = false
-        private var lastSource: String?
-        private var lastTheme: MermaidTheme?
-
-        init(_ parent: MermaidWebView) {
-            self.parent = parent
-        }
-
-        func configure(_ webView: WKWebView) {
-            webView.enclosingScrollView?.hasVerticalScroller = false
-            webView.enclosingScrollView?.hasHorizontalScroller = false
-            webView.enclosingScrollView?.verticalScrollElasticity = .none
-            webView.enclosingScrollView?.horizontalScrollElasticity = .none
-            webView.enclosingScrollView?.drawsBackground = false
-        }
-
-        func renderIfNeeded(force: Bool = false) {
-            guard isLoaded, let webView else { return }
-            guard force || parent.source != lastSource || parent.theme != lastTheme else {
-                return
-            }
-
-            lastSource = parent.source
-            lastTheme = parent.theme
-
-            let source = Self.jsonString(parent.source)
-            let theme = Self.jsonString(parent.theme.rawValue)
-            webView.evaluateJavaScript(
-                "window.luminotes.render(\(source), \(theme));",
-                completionHandler: nil
-            )
-        }
-
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            isLoaded = true
-            configure(webView)
-            renderIfNeeded(force: true)
-        }
-
-        func webView(
-            _ webView: WKWebView,
-            decidePolicyFor navigationAction: WKNavigationAction,
-            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
-        ) {
-            if navigationAction.navigationType == .linkActivated,
-               let url = navigationAction.request.url {
-                if url.scheme == "http" || url.scheme == "https" {
-                    NSWorkspace.shared.open(url)
-                }
-                decisionHandler(.cancel)
-                return
-            }
-            decisionHandler(.allow)
-        }
-
-        func userContentController(
-            _ userContentController: WKUserContentController,
-            didReceive message: WKScriptMessage
-        ) {
-            guard message.name == "pele",
-                  let body = message.body as? [String: Any],
-                  body["type"] as? String == "height",
-                  let value = (body["height"] as? NSNumber)?.doubleValue else {
-                return
-            }
-
-            let newHeight = max(48, min(8000, CGFloat(value)))
-            DispatchQueue.main.async { [weak self] in
-                guard let self, abs(self.parent.height - newHeight) > 0.5 else { return }
-                self.parent.height = newHeight
-            }
-        }
-
-        private static func jsonString(_ value: String) -> String {
-            guard let data = try? JSONEncoder().encode(value),
-                  let string = String(data: data, encoding: .utf8) else {
-                return "\"\""
-            }
-            return string
-        }
-    }
+enum MermaidTheme: String {
+    case light
+    case dark
 }
 
 private enum MermaidPage {
@@ -480,4 +449,423 @@ private enum MermaidPage {
     <body>Could not load the bundled diagram renderer.</body>
     </html>
     """
+}
+
+// MARK: - Shared renderer
+
+struct MermaidRenderKey: Hashable {
+    let source: String
+    let theme: MermaidTheme
+    let widthBucket: Int
+
+    init(source: String, theme: MermaidTheme, width: CGFloat) {
+        self.source = source
+        self.theme = theme
+        self.widthBucket = MermaidRenderService.widthBucket(for: width)
+    }
+
+    var width: CGFloat { CGFloat(widthBucket) }
+}
+
+struct MermaidRenderResult {
+    let image: NSImage
+    let height: CGFloat
+}
+
+/// Renders Mermaid diagrams in one long-lived offscreen `WKWebView`.
+///
+/// A `WKWebView` per diagram made scrolling pay for a WebKit process launch,
+/// the system font registry walk, and a 700 KB script parse every time a
+/// diagram scrolled into view. This service creates one web view lazily, loads
+/// `MermaidPage.html` once, and keeps its web process warm for the lifetime of
+/// the app. Each diagram is reduced to a cached snapshot image, so the scroll
+/// path contains no web views at all.
+@MainActor
+final class MermaidRenderService: NSObject {
+    static let shared = MermaidRenderService()
+
+    /// Snapshots are a few megabytes each; keep the cache deliberately small
+    /// and drop the oldest entries when it is full.
+    private static let cacheLimit = 60
+    private static let heightWaitTimeout: TimeInterval = 0.4
+    private static let heightSettleDelay: TimeInterval = 0.09
+    private static let loadTimeout: TimeInterval = 8
+
+    private var cache: [MermaidRenderKey: MermaidRenderResult] = [:]
+    private var cacheOrder: [MermaidRenderKey] = []
+    private var inFlight: [MermaidRenderKey: Task<MermaidRenderResult?, Never>] = [:]
+
+    private var webView: WKWebView?
+    private var hostWindow: NSWindow?
+    private var isPageReady = false
+    private var didFailLoading = false
+    private var loadWaiters: [CheckedContinuation<Bool, Never>] = []
+    private var loadTimeoutTask: Task<Void, Never>?
+
+    /// The one shared web page renders one diagram at a time, so renders queue
+    /// here. `isRendering` owns the slot; the waiters take over ownership in
+    /// order when it is released.
+    private var isRendering = false
+    private var renderWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private var heightWaiter: CheckedContinuation<CGFloat?, Never>?
+    private var heightSequence: UInt64 = 0
+    private var pendingHeight: CGFloat?
+    private var heightSettleTask: Task<Void, Never>?
+
+    nonisolated static func widthBucket(for width: CGFloat) -> Int {
+        let clamped = min(max(width, 240), 2400)
+        return max(240, Int(clamped / 16) * 16)
+    }
+
+    func cachedRender(
+        source: String,
+        theme: MermaidTheme,
+        width: CGFloat
+    ) -> (image: NSImage, height: CGFloat)? {
+        let key = MermaidRenderKey(source: source, theme: theme, width: width)
+        guard let result = cache[key] else { return nil }
+        return (result.image, result.height)
+    }
+
+    /// Renders `source` at `width` and returns a transparent snapshot plus the
+    /// diagram height. Calls for the same key are coalesced, so a diagram that
+    /// scrolls back into view while its first render is still running waits on
+    /// that render instead of starting another one.
+    func render(
+        source: String,
+        theme: MermaidTheme,
+        width: CGFloat
+    ) async -> (image: NSImage, height: CGFloat)? {
+        let key = MermaidRenderKey(source: source, theme: theme, width: width)
+        if let result = cache[key] {
+            return (result.image, result.height)
+        }
+
+        let task: Task<MermaidRenderResult?, Never>
+        if let existing = inFlight[key] {
+            task = existing
+        } else {
+            task = Task { @MainActor [weak self] in
+                guard let self else { return nil }
+                defer { self.inFlight[key] = nil }
+                return await self.performRender(key: key)
+            }
+            inFlight[key] = task
+        }
+
+        guard let result = await task.value else { return nil }
+        return (result.image, result.height)
+    }
+
+    private func performRender(key: MermaidRenderKey) async -> MermaidRenderResult? {
+        if let cached = cache[key] { return cached }
+
+        await acquireRenderSlot()
+        defer { releaseRenderSlot() }
+
+        // Another (coalesced) render may have produced this key while we waited.
+        if let cached = cache[key] { return cached }
+        guard let webView = await readyWebView() else { return nil }
+
+        let width = key.width
+        resizeHost(to: CGSize(width: width, height: max(200, webView.frame.height)))
+        webView.layoutSubtreeIfNeeded()
+
+        let source = Self.jsonString(key.source)
+        let theme = Self.jsonString(key.theme.rawValue)
+        let script = "window.luminotes.render(\(source), \(theme));"
+
+        // The height postMessage is the primary signal; measuring afterwards is
+        // both a cross-check and a fallback for when WebKit throttles rAF in the
+        // offscreen host window.
+        let postedHeight = await renderAndWaitForHeight(webView, script: script)
+        let measuredHeight = await measureHeight(webView)
+        let height = min(max(measuredHeight ?? postedHeight ?? 150, 48), 8000)
+
+        resizeHost(to: CGSize(width: width, height: height))
+        webView.layoutSubtreeIfNeeded()
+
+        let rect = CGRect(x: 0, y: 0, width: width, height: height)
+        guard let image = await snapshot(of: rect, in: webView) else { return nil }
+
+        let result = MermaidRenderResult(image: image, height: height)
+        store(result, for: key)
+        return result
+    }
+
+    // MARK: Web view
+
+    private func ensureWebView() -> WKWebView {
+        if let webView { return webView }
+
+        let configuration = WKWebViewConfiguration()
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = true
+        configuration.userContentController.add(self, name: "pele")
+
+        let view = WKWebView(
+            frame: CGRect(x: 0, y: 0, width: 640, height: 400),
+            configuration: configuration
+        )
+        view.allowsMagnification = false
+        view.setValue(false, forKey: "drawsBackground")
+        view.underPageBackgroundColor = .clear
+        view.navigationDelegate = self
+
+        // `takeSnapshot` is reliable only for a web view that has a window and
+        // a live rendering surface. Host it in a transparent, mouse-ignoring,
+        // non-activating window parked far off screen: never part of the app's
+        // visible hierarchy, but still a real window. Alpha zero also keeps it
+        // out of window-server compositing; WebKit's snapshot renders page
+        // content itself, so transparency does not affect the captured image.
+        let container = NSView(frame: view.frame)
+        container.autoresizesSubviews = false
+        container.addSubview(view)
+
+        let window = NSWindow(
+            contentRect: view.frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = container
+        window.isReleasedWhenClosed = false
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = false
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        window.animationBehavior = .none
+        window.isMovable = false
+        window.isRestorable = false
+        window.isExcludedFromWindowsMenu = true
+        window.tabbingMode = .disallowed
+        window.collectionBehavior = [.ignoresCycle, .fullScreenAuxiliary]
+        window.setFrameOrigin(NSPoint(x: -30_000, y: -30_000))
+        window.orderBack(nil)
+
+        self.webView = view
+        self.hostWindow = window
+
+        let html = MermaidPage.html ?? MermaidPage.missingLibraryHTML
+        view.loadHTMLString(html, baseURL: nil)
+
+        return view
+    }
+
+    private func resizeHost(to size: CGSize) {
+        hostWindow?.setContentSize(NSSize(width: size.width, height: size.height))
+        webView?.frame = CGRect(origin: .zero, size: size)
+    }
+
+    private func readyWebView() async -> WKWebView? {
+        if isPageReady, let webView { return webView }
+        guard !didFailLoading, MermaidPage.html != nil else { return nil }
+
+        let view = ensureWebView()
+        if isPageReady { return view }
+
+        let loaded = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            loadWaiters.append(continuation)
+            guard loadWaiters.count == 1 else { return }
+
+            loadTimeoutTask?.cancel()
+            loadTimeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(Self.loadTimeout * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                self?.finishLoading(success: false)
+            }
+        }
+        return loaded ? view : nil
+    }
+
+    private func finishLoading(success: Bool) {
+        loadTimeoutTask?.cancel()
+        loadTimeoutTask = nil
+        isPageReady = success
+        didFailLoading = !success
+
+        let waiters = loadWaiters
+        loadWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume(returning: success)
+        }
+    }
+
+    // MARK: Rendering
+
+    private func acquireRenderSlot() async {
+        if !isRendering {
+            isRendering = true
+            return
+        }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            renderWaiters.append(continuation)
+        }
+    }
+
+    private func releaseRenderSlot() {
+        if renderWaiters.isEmpty {
+            isRendering = false
+        } else {
+            // Hand the slot straight to the next waiter.
+            renderWaiters.removeFirst().resume()
+        }
+    }
+
+    /// Arms the height waiter before evaluating the render script, then waits
+    /// for the page to post its height through the existing `pele` handler.
+    private func renderAndWaitForHeight(_ webView: WKWebView, script: String) async -> CGFloat? {
+        heightSequence &+= 1
+        let sequence = heightSequence
+
+        return await withCheckedContinuation { (continuation: CheckedContinuation<CGFloat?, Never>) in
+            pendingHeight = nil
+            heightWaiter = continuation
+
+            // Hard timeout; the caller falls back to measuring the DOM.
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(Self.heightWaitTimeout * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                self?.resolveHeight(sequence: sequence)
+            }
+
+            webView.evaluateJavaScript(script) { [weak self] _, _ in
+                // The render script has run, so the DOM is already laid out.
+                // Give an in-flight height post a moment to arrive, then fall
+                // back to measuring instead of waiting out the whole timeout.
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 60_000_000)
+                    guard !Task.isCancelled else { return }
+                    self?.resolveHeight(sequence: sequence)
+                }
+            }
+        }
+    }
+
+    private func measureHeight(_ webView: WKWebView) async -> CGFloat? {
+        let script = """
+        (function () {
+            var element = document.getElementById('diagram');
+            if (!element) { return 0; }
+            return Math.ceil(element.getBoundingClientRect().height + 4);
+        })();
+        """
+        guard let raw = try? await webView.evaluateJavaScript(script),
+              let value = raw as? NSNumber else {
+            return nil
+        }
+        let height = CGFloat(value.doubleValue)
+        return height > 0 ? min(max(height, 48), 8000) : nil
+    }
+
+    private func snapshot(of rect: CGRect, in webView: WKWebView) async -> NSImage? {
+        await withCheckedContinuation { (continuation: CheckedContinuation<NSImage?, Never>) in
+            let configuration = WKSnapshotConfiguration()
+            configuration.rect = rect
+            webView.takeSnapshot(with: configuration) { image, _ in
+                continuation.resume(returning: image)
+            }
+        }
+    }
+
+    // MARK: Height messages
+
+    private func receiveHeight(_ height: CGFloat) {
+        guard heightWaiter != nil else { return }
+
+        // ResizeObserver and rAF can both report during a render. Wait for the
+        // stream to settle briefly, then resolve with the latest value.
+        let sequence = heightSequence
+        pendingHeight = height
+        heightSettleTask?.cancel()
+        heightSettleTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(Self.heightSettleDelay * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.resolveHeight(sequence: sequence)
+        }
+    }
+
+    private func resolveHeight(sequence: UInt64? = nil) {
+        if let sequence, sequence != heightSequence { return }
+        guard let waiter = heightWaiter else { return }
+        heightWaiter = nil
+        heightSettleTask?.cancel()
+        heightSettleTask = nil
+
+        let value = pendingHeight
+        pendingHeight = nil
+        waiter.resume(returning: value)
+    }
+
+    // MARK: Cache
+
+    private func store(_ result: MermaidRenderResult, for key: MermaidRenderKey) {
+        if cache[key] == nil {
+            cacheOrder.append(key)
+        }
+        cache[key] = result
+
+        while cacheOrder.count > Self.cacheLimit {
+            let oldest = cacheOrder.removeFirst()
+            cache.removeValue(forKey: oldest)
+        }
+    }
+
+    // MARK: Helpers
+
+    private static func jsonString(_ value: String) -> String {
+        guard let data = try? JSONEncoder().encode(value),
+              let string = String(data: data, encoding: .utf8) else {
+            return "\"\""
+        }
+        return string
+    }
+}
+
+extension MermaidRenderService: WKNavigationDelegate {
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        finishLoading(success: true)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didFailProvisionalNavigation navigation: WKNavigation!,
+        withError error: Error
+    ) {
+        finishLoading(success: false)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didFail navigation: WKNavigation!,
+        withError error: Error
+    ) {
+        finishLoading(success: false)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        // WebKit can kill the shared web process under memory pressure. Reload
+        // the page so later renders have the warm HTML and mermaid runtime.
+        isPageReady = false
+        didFailLoading = false
+        let html = MermaidPage.html ?? MermaidPage.missingLibraryHTML
+        webView.loadHTMLString(html, baseURL: nil)
+    }
+}
+
+extension MermaidRenderService: WKScriptMessageHandler {
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        guard message.name == "pele",
+              let body = message.body as? [String: Any],
+              body["type"] as? String == "height",
+              let value = (body["height"] as? NSNumber)?.doubleValue else {
+            return
+        }
+
+        receiveHeight(max(48, min(8000, CGFloat(value))))
+    }
 }

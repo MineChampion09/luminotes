@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 struct DatabaseBlockView: View {
-    @ObservedObject var viewModel: EditorViewModel
+    let viewModel: EditorViewModel
     let block: Block
 
     @State private var config: DatabaseConfig?
@@ -20,6 +20,10 @@ struct DatabaseBlockView: View {
     @State private var dropTargetColumn: String?
     @State private var showingSearch = false
     @State private var searchText = ""
+    @State private var rowReloadGeneration = 0
+    @State private var isReloadingRows = false
+    @State private var rowReloadPending = false
+    @State private var loadedRowSignature: DatabaseFolderSignature?
     @FocusState private var searchFocused: Bool
 
     private var currentView: DatabaseView? {
@@ -67,18 +71,22 @@ struct DatabaseBlockView: View {
     // MARK: - Main shell
 
     private func databaseView(config: DatabaseConfig, folderURL: URL) -> some View {
-        VStack(spacing: 0) {
+        let view = config.view(for: block.databaseViewID)
+        let values = DatabaseRowValueIndex(rows: rows, config: config)
+        let filtered = filteredRows(rows, view: view, config: config, values: values)
+
+        return VStack(spacing: 0) {
             header(config: config, folderURL: folderURL)
             if showingSearch {
-                searchBar(config: config)
+                searchBar(resultCount: filtered.count)
             }
             if hasActiveOptions(config) {
                 optionsBar(config: config)
             }
             Divider().overlay(Palette.border.opacity(0.55))
-            content(config: config)
+            content(config: config, filtered: filtered, values: values)
         }
-        .glassPanel(cornerRadius: 14)
+        .opaquePanel(cornerRadius: 14, border: nil)
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -115,9 +123,9 @@ struct DatabaseBlockView: View {
                             showingSearch ? Palette.primaryText : Palette.secondaryText
                         )
                         .frame(width: 26, height: 26)
-                        .glassPanel(
+                        .opaquePanel(
                             cornerRadius: 6,
-                            tint: showingSearch ? Palette.selection : nil
+                            fill: showingSearch ? Palette.selection : Palette.menu
                         )
                         .contentShape(Rectangle())
                 }
@@ -142,7 +150,7 @@ struct DatabaseBlockView: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(Palette.secondaryText)
                         .frame(width: 26, height: 26)
-                        .glassPanel(cornerRadius: 6)
+                        .opaquePanel(cornerRadius: 6)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plainPointer)
@@ -176,7 +184,7 @@ struct DatabaseBlockView: View {
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(Palette.tertiaryText)
                         .frame(width: 22, height: 22)
-                        .glassPanel(cornerRadius: 5)
+                        .opaquePanel(cornerRadius: 5)
                         .contentShape(Rectangle())
                 }
                 .menuStyle(.borderlessButton)
@@ -209,9 +217,9 @@ struct DatabaseBlockView: View {
             .foregroundStyle(isActive ? Palette.primaryText : Palette.secondaryText)
             .padding(.horizontal, 8)
             .frame(height: 24)
-            .glassPanel(
+            .opaquePanel(
                 cornerRadius: 6,
-                tint: isActive ? Palette.selection : nil
+                fill: isActive ? Palette.selection : Palette.menu
             )
             .contentShape(Rectangle())
         }
@@ -231,7 +239,7 @@ struct DatabaseBlockView: View {
         }
     }
 
-    private func searchBar(config: DatabaseConfig) -> some View {
+    private func searchBar(resultCount: Int) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 10.5))
@@ -244,7 +252,7 @@ struct DatabaseBlockView: View {
                 .focused($searchFocused)
 
             if !searchText.isEmpty {
-                Text("\(searchResultCount(config: config)) results")
+                Text("\(resultCount) results")
                     .font(.system(size: 9.5, weight: .medium))
                     .foregroundStyle(Palette.tertiaryText)
 
@@ -273,7 +281,7 @@ struct DatabaseBlockView: View {
         }
         .padding(.horizontal, 10)
         .frame(height: 32)
-        .glassPanel(cornerRadius: 8)
+        .opaquePanel(cornerRadius: 8, fill: Palette.code)
         .padding(.horizontal, 11)
         .padding(.bottom, 7)
         .onAppear {
@@ -281,11 +289,6 @@ struct DatabaseBlockView: View {
                 searchFocused = true
             }
         }
-    }
-
-    private func searchResultCount(config: DatabaseConfig) -> Int {
-        let view = config.view(for: block.databaseViewID)
-        return filteredRows(rows, view: view, config: config).count
     }
 
     private func optionsBar(config: DatabaseConfig) -> some View {
@@ -353,11 +356,14 @@ struct DatabaseBlockView: View {
     // MARK: - Content
 
     @ViewBuilder
-    private func content(config: DatabaseConfig) -> some View {
+    private func content(
+        config: DatabaseConfig,
+        filtered: [DatabaseRow],
+        values: DatabaseRowValueIndex
+    ) -> some View {
         let view = config.view(for: block.databaseViewID)
         let properties = visibleProperties
-        let filtered = filteredRows(rows, view: view, config: config)
-        let sorted = sortedRows(filtered, view: view, config: config)
+        let sorted = sortedRows(filtered, view: view, config: config, values: values)
 
         if rows.isEmpty {
             emptyDatabaseView
@@ -368,9 +374,19 @@ struct DatabaseBlockView: View {
             case .table:
                 tableContent(rows: sorted, properties: properties, config: config)
             case .board:
-                boardContent(rows: sorted, properties: properties, config: config)
+                boardContent(
+                    rows: sorted,
+                    properties: properties,
+                    config: config,
+                    values: values
+                )
             case .list:
-                listContent(rows: sorted, properties: properties, config: config)
+                listContent(
+                    rows: sorted,
+                    properties: properties,
+                    config: config,
+                    values: values
+                )
             }
         }
     }
@@ -451,7 +467,7 @@ struct DatabaseBlockView: View {
                 )
             }
         }
-        .glassPanel(cornerRadius: 0)
+        .opaquePanel(cornerRadius: 0, border: nil)
     }
 
     private func columnWidth(for property: DatabaseProperty) -> CGFloat {
@@ -475,7 +491,8 @@ struct DatabaseBlockView: View {
     private func boardContent(
         rows: [DatabaseRow],
         properties: [DatabaseProperty],
-        config: DatabaseConfig
+        config: DatabaseConfig,
+        values: DatabaseRowValueIndex
     ) -> some View {
         let view = config.view(for: block.databaseViewID)
         let groupProperty = config.property(for: view.groupPropertyID ?? "")
@@ -487,14 +504,14 @@ struct DatabaseBlockView: View {
 
         var columns = groupProperty.options
         for row in rows {
-            let value = row.rawValue(for: groupProperty, config: config)
+            let value = values.rawValue(for: row, property: groupProperty)
             if !value.isEmpty, !columns.contains(value) {
                 columns.append(value)
             }
         }
 
         let grouped = Dictionary(grouping: rows) { row -> String in
-            let value = row.rawValue(for: groupProperty, config: config)
+            let value = values.rawValue(for: row, property: groupProperty)
             return value.isEmpty ? "No group" : value
         }
         if grouped["No group"] != nil, !columns.contains("No group") {
@@ -560,7 +577,7 @@ struct DatabaseBlockView: View {
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(Palette.tertiaryText)
                         .frame(width: 20, height: 20)
-                        .glassPanel(cornerRadius: 5)
+                        .opaquePanel(cornerRadius: 5)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plainPointer)
@@ -594,9 +611,10 @@ struct DatabaseBlockView: View {
             .frame(maxHeight: 360)
         }
         .frame(width: 250, alignment: .top)
-        .glassPanel(
+        .opaquePanel(
             cornerRadius: 10,
-            tint: isTargeted ? Palette.selection : nil
+            fill: isTargeted ? Palette.selection : Palette.page,
+            border: nil
         )
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -648,9 +666,6 @@ struct DatabaseBlockView: View {
             Text("Group this board")
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(Palette.primaryText)
-            Text("Choose a select property to create columns.")
-                .font(.system(size: 10.5))
-                .foregroundStyle(Palette.secondaryText)
             Menu("Choose property") {
                 ForEach(config.properties.filter { $0.type == .select || $0.type == .multiSelect }) { property in
                     Button(property.name) {
@@ -671,12 +686,13 @@ struct DatabaseBlockView: View {
     private func listContent(
         rows: [DatabaseRow],
         properties: [DatabaseProperty],
-        config: DatabaseConfig
+        config: DatabaseConfig,
+        values: DatabaseRowValueIndex
     ) -> some View {
         let view = config.view(for: block.databaseViewID)
         let groupProperty = config.property(for: view.groupPropertyID ?? "")
-        let grouped = groupedRows(rows, property: groupProperty, config: config)
-        let order = groupOrder(rows, property: groupProperty, config: config)
+        let grouped = groupedRows(rows, property: groupProperty, values: values)
+        let order = groupOrder(rows, property: groupProperty, values: values)
 
         return ScrollView(.vertical, showsIndicators: true) {
             LazyVStack(spacing: 0) {
@@ -725,11 +741,11 @@ struct DatabaseBlockView: View {
     private func groupedRows(
         _ rows: [DatabaseRow],
         property: DatabaseProperty?,
-        config: DatabaseConfig
+        values: DatabaseRowValueIndex
     ) -> [String: [DatabaseRow]] {
         guard let property else { return [:] }
         return Dictionary(grouping: rows) { row -> String in
-            let value = row.rawValue(for: property, config: config)
+            let value = values.rawValue(for: row, property: property)
             return value.isEmpty ? "No group" : value
         }
     }
@@ -737,18 +753,18 @@ struct DatabaseBlockView: View {
     private func groupOrder(
         _ rows: [DatabaseRow],
         property: DatabaseProperty?,
-        config: DatabaseConfig
+        values: DatabaseRowValueIndex
     ) -> [String] {
         guard let property else { return [] }
         var order = property.options
         for row in rows {
-            let value = row.rawValue(for: property, config: config)
+            let value = values.rawValue(for: row, property: property)
             if !value.isEmpty, !order.contains(value) {
                 order.append(value)
             }
         }
         let hasUngrouped = rows.contains {
-            $0.rawValue(for: property, config: config).isEmpty
+            values.rawValue(for: $0, property: property).isEmpty
         }
         if hasUngrouped, !order.contains("No group") {
             order.append("No group")
@@ -784,9 +800,6 @@ struct DatabaseBlockView: View {
             Text("No pages yet")
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(Palette.primaryText)
-            Text("Create the first page in this database.")
-                .font(.system(size: 10.5))
-                .foregroundStyle(Palette.secondaryText)
             Button {
                 newRowGroupValue = nil
                 showingNewRow = true
@@ -808,9 +821,6 @@ struct DatabaseBlockView: View {
             Text("No rows match this view")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(Palette.primaryText)
-            Text("Adjust the search or filters to see more pages.")
-                .font(.system(size: 10.5))
-                .foregroundStyle(Palette.secondaryText)
             Button("Clear search and filters") {
                 searchText = ""
                 mutateView {
@@ -835,7 +845,7 @@ struct DatabaseBlockView: View {
         }
         .frame(maxWidth: .infinity)
         .padding(26)
-        .glassPanel(cornerRadius: 12)
+        .opaquePanel(cornerRadius: 12)
     }
 
     private var errorView: some View {
@@ -857,7 +867,7 @@ struct DatabaseBlockView: View {
         }
         .frame(maxWidth: .infinity)
         .padding(26)
-        .glassPanel(cornerRadius: 12)
+        .opaquePanel(cornerRadius: 12)
     }
 
     private var chooseFolderView: some View {
@@ -874,10 +884,6 @@ struct DatabaseBlockView: View {
             Text("Database")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Palette.primaryText)
-            Text("Turn a project folder into a table, board, or list.")
-                .font(.system(size: 10.5))
-                .foregroundStyle(Palette.secondaryText)
-                .multilineTextAlignment(.center)
 
             if viewModel.projectURL == nil {
                 Text("Open a project first.")
@@ -894,7 +900,7 @@ struct DatabaseBlockView: View {
         }
         .frame(maxWidth: .infinity)
         .padding(28)
-        .glassPanel(cornerRadius: 14)
+        .opaquePanel(cornerRadius: 14)
     }
 
     @ViewBuilder
@@ -1009,14 +1015,115 @@ struct DatabaseBlockView: View {
         reloadRows()
     }
 
-    private func reloadRows() {
+    private func reloadRows(force: Bool = false) {
         guard let config, let folderURL, let projectURL = viewModel.projectURL else { return }
-        rows = (try? DatabaseStore.listRows(
+
+        // Skip the scan when the files that make up this database have not
+        // changed. This keeps `.onChange(of: projectFiles)` (and re-appearances
+        // during scrolling) from rescanning the folder on every publish.
+        if !force, let loadedRowSignature,
+           let current = folderSignature(folderURL: folderURL, config: config),
+           current == loadedRowSignature {
+            return
+        }
+
+        rowReloadGeneration &+= 1
+        let generation = rowReloadGeneration
+
+        guard !isReloadingRows else {
+            rowReloadPending = true
+            return
+        }
+        isReloadingRows = true
+        loadRows(
             folderURL: folderURL,
-            projectRoot: projectURL,
-            config: config
-        )) ?? []
+            projectURL: projectURL,
+            config: config,
+            generation: generation
+        )
     }
+
+    private func loadRows(
+        folderURL: URL,
+        projectURL: URL,
+        config: DatabaseConfig,
+        generation: Int
+    ) {
+        Task { @MainActor in
+            let loaded = await DatabaseStore.listRowsOffMain(
+                folderURL: folderURL,
+                projectRoot: projectURL,
+                config: config
+            )
+            isReloadingRows = false
+            if generation == rowReloadGeneration {
+                rows = loaded
+                loadedRowSignature = rowSignature(for: loaded, config: config)
+            }
+            if rowReloadPending {
+                rowReloadPending = false
+                reloadRows()
+            }
+        }
+    }
+
+    private func folderSignature(
+        folderURL: URL,
+        config: DatabaseConfig
+    ) -> DatabaseFolderSignature? {
+        let files = viewModel.projectFiles
+        guard !files.isEmpty else { return nil }
+
+        let folder = folderURL.standardizedFileURL
+        var entries = Set<DatabaseFolderSignature.File>()
+        for file in files {
+            guard file.url.deletingLastPathComponent().standardizedFileURL == folder else {
+                continue
+            }
+            let isMarkdown = Self.markdownExtensions.contains(file.fileExtension)
+            let isAsset = Self.assetExtensions.contains(file.fileExtension)
+            guard isMarkdown || isAsset else { continue }
+            switch config.rowSource {
+            case .notes where !isMarkdown: continue
+            case .assets where !isAsset: continue
+            default: break
+            }
+            entries.insert(
+                DatabaseFolderSignature.File(
+                    path: file.url.standardizedFileURL.path,
+                    modifiedAt: file.modifiedAt
+                )
+            )
+        }
+
+        return DatabaseFolderSignature(
+            files: entries,
+            rowSource: config.rowSource,
+            assetValues: config.assetValues
+        )
+    }
+
+    private func rowSignature(
+        for rows: [DatabaseRow],
+        config: DatabaseConfig
+    ) -> DatabaseFolderSignature {
+        DatabaseFolderSignature(
+            files: Set(rows.map {
+                DatabaseFolderSignature.File(
+                    path: $0.url.standardizedFileURL.path,
+                    modifiedAt: $0.modifiedAt
+                )
+            }),
+            rowSource: config.rowSource,
+            assetValues: config.assetValues
+        )
+    }
+
+    private static let markdownExtensions: Set<String> = ["md", "markdown"]
+    private static let assetExtensions: Set<String> = [
+        "pdf", "png", "jpg", "jpeg", "gif", "webp", "svg", "heic", "heif",
+        "tif", "tiff", "bmp", "avif"
+    ]
 
     private func applyConfig(_ updated: DatabaseConfig) {
         guard let folderURL, !updated.views.isEmpty else { return }
@@ -1061,7 +1168,9 @@ struct DatabaseBlockView: View {
                     for: row.url
                 )
             }
-            reloadRows()
+            // The in-memory project file list may still hold the old
+            // modification date, so bypass the signature check after an edit.
+            reloadRows(force: true)
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -1201,14 +1310,22 @@ struct DatabaseBlockView: View {
     private func filteredRows(
         _ rows: [DatabaseRow],
         view: DatabaseView,
-        config: DatabaseConfig
+        config: DatabaseConfig,
+        values: DatabaseRowValueIndex
     ) -> [DatabaseRow] {
         var result = rows
 
         if !view.filters.isEmpty {
             result = result.filter { row in
                 view.filters.allSatisfy { filter in
-                    DatabaseStore.matches(row, filter: filter, config: config)
+                    guard let property = config.property(for: filter.propertyID) else {
+                        return true
+                    }
+                    return DatabaseStore.matches(
+                        rawValue: values.rawValue(for: row, property: property),
+                        filter: filter,
+                        property: property
+                    )
                 }
             }
         }
@@ -1220,7 +1337,7 @@ struct DatabaseBlockView: View {
                     return true
                 }
                 return config.properties.contains { property in
-                    row.displayValue(for: property, config: config)
+                    values.displayValue(for: row, property: property)
                         .localizedCaseInsensitiveContains(query)
                 }
             }
@@ -1232,14 +1349,15 @@ struct DatabaseBlockView: View {
     private func sortedRows(
         _ rows: [DatabaseRow],
         view: DatabaseView,
-        config: DatabaseConfig
+        config: DatabaseConfig,
+        values: DatabaseRowValueIndex
     ) -> [DatabaseRow] {
         guard !view.sorts.isEmpty else { return rows }
 
         return rows.sorted { left, right in
             for sort in view.sorts {
                 guard let property = config.property(for: sort.propertyID) else { continue }
-                let result = compare(left, right, property: property, config: config)
+                let result = compare(left, right, property: property, values: values)
                 if result == .orderedSame { continue }
                 return sort.ascending
                     ? result == .orderedAscending
@@ -1253,21 +1371,21 @@ struct DatabaseBlockView: View {
         _ left: DatabaseRow,
         _ right: DatabaseRow,
         property: DatabaseProperty,
-        config: DatabaseConfig
+        values: DatabaseRowValueIndex
     ) -> ComparisonResult {
         switch property.type {
         case .number:
-            let leftValue = Double(left.rawValue(for: property, config: config)) ?? 0
-            let rightValue = Double(right.rawValue(for: property, config: config)) ?? 0
+            let leftValue = Double(values.rawValue(for: left, property: property)) ?? 0
+            let rightValue = Double(values.rawValue(for: right, property: property)) ?? 0
             if leftValue == rightValue { return .orderedSame }
             return leftValue < rightValue ? .orderedAscending : .orderedDescending
 
         case .date:
             let leftValue = DatabaseRow.isoFormatter.date(
-                from: left.rawValue(for: property, config: config)
+                from: values.rawValue(for: left, property: property)
             ) ?? left.modifiedAt
             let rightValue = DatabaseRow.isoFormatter.date(
-                from: right.rawValue(for: property, config: config)
+                from: values.rawValue(for: right, property: property)
             ) ?? right.modifiedAt
             if leftValue == rightValue { return .orderedSame }
             return leftValue < rightValue ? .orderedAscending : .orderedDescending
@@ -1279,15 +1397,15 @@ struct DatabaseBlockView: View {
             return leftValue < rightValue ? .orderedAscending : .orderedDescending
 
         case .checkbox:
-            let leftValue = left.rawValue(for: property, config: config) == "true"
-            let rightValue = right.rawValue(for: property, config: config) == "true"
+            let leftValue = values.rawValue(for: left, property: property) == "true"
+            let rightValue = values.rawValue(for: right, property: property) == "true"
             if leftValue == rightValue { return .orderedSame }
             return leftValue ? .orderedDescending : .orderedAscending
 
         default:
-            return left.displayValue(for: property, config: config)
+            return values.displayValue(for: left, property: property)
                 .localizedStandardCompare(
-                    right.displayValue(for: property, config: config)
+                    values.displayValue(for: right, property: property)
                 )
         }
     }
@@ -1493,7 +1611,7 @@ private struct DatabaseBoardCard: View {
             }
             .padding(8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .glassPanel(cornerRadius: 7)
+            .opaquePanel(cornerRadius: 7, border: nil)
             .overlay(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .stroke(Palette.border.opacity(0.55), lineWidth: 0.7)
@@ -1717,6 +1835,80 @@ private struct DatabaseRenameViewSheet: View {
             focused = true
         }
     }
+}
+
+// MARK: - Derived row values
+
+/// Raw and display values for every property of every row, computed once per
+/// render pass so filtering, searching, sorting and grouping all read cached
+/// strings instead of re-evaluating formulas (or reformatting dates) per
+/// comparison.
+private struct DatabaseRowValueIndex {
+    private let rawValues: [String: [String: String]]
+    private let displayValues: [String: [String: String]]
+
+    init(rows: [DatabaseRow], config: DatabaseConfig) {
+        var raw: [String: [String: String]] = [:]
+        var display: [String: [String: String]] = [:]
+        raw.reserveCapacity(rows.count)
+        display.reserveCapacity(rows.count)
+
+        for row in rows {
+            var rowRaw: [String: String] = [:]
+            var rowDisplay: [String: String] = [:]
+            rowRaw.reserveCapacity(config.properties.count)
+            rowDisplay.reserveCapacity(config.properties.count)
+            for property in config.properties {
+                let value = row.rawValue(for: property, config: config)
+                rowRaw[property.id] = value
+                rowDisplay[property.id] = Self.formattedDisplayValue(value, property: property)
+            }
+            raw[row.id] = rowRaw
+            display[row.id] = rowDisplay
+        }
+
+        rawValues = raw
+        displayValues = display
+    }
+
+    func rawValue(for row: DatabaseRow, property: DatabaseProperty) -> String {
+        rawValues[row.id]?[property.id] ?? row.rawValue(for: property)
+    }
+
+    func displayValue(for row: DatabaseRow, property: DatabaseProperty) -> String {
+        if let value = displayValues[row.id]?[property.id] {
+            return value
+        }
+        return Self.formattedDisplayValue(rawValue(for: row, property: property), property: property)
+    }
+
+    private static func formattedDisplayValue(
+        _ raw: String,
+        property: DatabaseProperty
+    ) -> String {
+        switch property.type {
+        case .checkbox:
+            return raw == "true" ? "Yes" : "No"
+        case .date:
+            guard let date = DatabaseRow.isoFormatter.date(from: raw) else { return raw }
+            return DatabaseRow.displayDateFormatter.string(from: date)
+        default:
+            return raw
+        }
+    }
+}
+
+/// Identity of the files a database view reads, used to skip redundant folder
+/// scans when `projectFiles` is republished without relevant changes.
+private struct DatabaseFolderSignature: Equatable {
+    struct File: Hashable {
+        let path: String
+        let modifiedAt: Date
+    }
+
+    let files: Set<File>
+    let rowSource: DatabaseRowSource
+    let assetValues: [String: [String: String]]
 }
 
 private extension View {

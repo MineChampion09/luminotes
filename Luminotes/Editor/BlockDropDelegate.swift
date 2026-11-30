@@ -8,7 +8,10 @@ struct BlockDropDelegate: DropDelegate {
     @Binding var dropTarget: DropTarget?
 
     func dropEntered(info: DropInfo) {
-        dropTarget = targetID.map(DropTarget.before) ?? .end
+        let target = targetID.map(DropTarget.before) ?? .end
+        if dropTarget != target {
+            dropTarget = target
+        }
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
@@ -43,12 +46,21 @@ struct BlockDropDelegate: DropDelegate {
 
         guard let provider = info.itemProviders(for: [.text]).first else { return false }
         provider.loadObject(ofClass: NSString.self) { object, _ in
-            guard let string = object as? String, let draggedID = UUID(uuidString: string) else { return }
+            guard let string = object as? String else { return }
+            let draggedIDs = string
+                .split(separator: ",")
+                .compactMap { UUID(uuidString: String($0).trimmingCharacters(in: .whitespaces)) }
+            guard !draggedIDs.isEmpty else { return }
+
             DispatchQueue.main.async {
-                if let targetID {
-                    viewModel.moveBlock(draggedID, before: targetID)
+                if draggedIDs.count == 1, let draggedID = draggedIDs.first {
+                    if let targetID {
+                        viewModel.moveBlock(draggedID, before: targetID)
+                    } else {
+                        viewModel.moveBlockToEnd(draggedID)
+                    }
                 } else {
-                    viewModel.moveBlockToEnd(draggedID)
+                    viewModel.moveBlocks(draggedIDs, before: targetID)
                 }
             }
         }

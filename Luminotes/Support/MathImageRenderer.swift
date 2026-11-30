@@ -7,6 +7,15 @@ final class MathImageRenderer {
     static let shared = MathImageRenderer()
 
     private let cache = NSCache<NSString, NSImage>()
+    private let descentCache = NSCache<NSString, NSNumber>()
+
+    private init() {
+        cache.countLimit = 300
+        cache.totalCostLimit = 64 * 1024 * 1024
+
+        // Descent values are tiny; a generous count keeps the lookup bounded.
+        descentCache.countLimit = 300
+    }
 
     func image(
         latex: String,
@@ -17,15 +26,19 @@ final class MathImageRenderer {
         guard !latex.isEmpty else { return nil }
 
         let appearance = NSApp.effectiveAppearance
-        var resolved = color
-        appearance.performAsCurrentDrawingAppearance {
-            resolved = color.usingColorSpace(.deviceRGB) ?? color
-        }
-        let rgb = resolved
-        let key = "\(latex)|\(fontSize)|\(displayStyle)|\(rgb.redComponent),\(rgb.greenComponent),\(rgb.blueComponent),\(rgb.alphaComponent)" as NSString
+
+        // Resolving the drawing appearance and converting the color to a device
+        // color space is comparatively expensive, so the cache key only uses the
+        // cheap inputs and the conversion happens on a miss.
+        let key = "\(latex)|\(fontSize)|\(displayStyle)|\(appearance.name.rawValue)|\(color.description)" as NSString
 
         if let cached = cache.object(forKey: key) {
             return cached
+        }
+
+        var rgb = color
+        appearance.performAsCurrentDrawingAppearance {
+            rgb = color.usingColorSpace(.deviceRGB) ?? color
         }
 
         let swiftUIColor = Color(
@@ -50,7 +63,10 @@ final class MathImageRenderer {
         renderer.scale = 2
 
         guard let image = renderer.nsImage else { return nil }
-        cache.setObject(image, forKey: key)
+        let representation = image.representations.first
+        let pixelWidth = representation?.pixelsWide ?? Int(image.size.width * 2)
+        let pixelHeight = representation?.pixelsHigh ?? Int(image.size.height * 2)
+        cache.setObject(image, forKey: key, cost: pixelWidth * pixelHeight * 4)
         return image
     }
 
@@ -61,11 +77,18 @@ final class MathImageRenderer {
         fontSize: CGFloat,
         displayStyle: Bool = false
     ) -> CGFloat {
-        Math.typographicBounds(
+        let key = "\(latex)|\(fontSize)|\(displayStyle)" as NSString
+        if let cached = descentCache.object(forKey: key) {
+            return CGFloat(cached.doubleValue)
+        }
+
+        let value = Math.typographicBounds(
             for: latex,
             fitting: ProposedViewSize(width: nil, height: nil),
             font: .init(name: .latinModern, size: fontSize),
             style: displayStyle ? .display : .text
         ).descent
+        descentCache.setObject(NSNumber(value: Double(value)), forKey: key)
+        return value
     }
 }

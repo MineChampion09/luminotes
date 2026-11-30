@@ -1,6 +1,6 @@
 import AppKit
-import Combine
 import Foundation
+import Observation
 import UniformTypeIdentifiers
 
 struct FocusRequest: Equatable {
@@ -27,24 +27,45 @@ enum SaveState {
     case error
 }
 
-@MainActor
-final class EditorViewModel: ObservableObject {
-    @Published private(set) var note: Note
-    @Published var focusedBlockID: UUID?
-    @Published var focusRequest: FocusRequest?
-    @Published var slashMenu: SlashMenuState?
-    @Published var dropTarget: DropTarget?
-    @Published var titleFocusRequest: UUID?
-    @Published var isSidebarVisible = true
-    @Published var isQuickOpenPresented = false
-    @Published private(set) var saveState: SaveState = .saved
+/// A block that is currently visible in the editor, together with the number
+/// its row shows when it belongs to a numbered list.
+struct VisibleRow: Identifiable {
+    let id: UUID
+    let block: Block
+    let listNumber: Int?
+}
 
-    @Published private(set) var projectURL: URL?
-    @Published private(set) var projectFiles: [ProjectFile] = []
-    @Published private(set) var selectedFileID: String?
-    @Published private(set) var currentFileURL: URL?
-    @Published var presentedAsset: ProjectFile?
-    @Published private(set) var navigationStack: [ProjectFile] = []
+/// Memoized outcome of `ProjectStore.findFile(named:)`, which walks the whole
+/// project. `.missing` is cached too so absent files don't re-enumerate.
+private enum CachedFileLookup {
+    case found(URL)
+    case missing
+}
+
+/// Serializes note writes against title renames. Title commits rename files on
+/// the main actor while a background write may still be landing.
+private let editorWriteLock = NSLock()
+
+@MainActor
+@Observable
+final class EditorViewModel {
+    private(set) var note: Note
+    var focusedBlockID: UUID?
+    var focusRequest: FocusRequest?
+    var slashMenu: SlashMenuState?
+    var dropTarget: DropTarget?
+    private(set) var selectedBlockIDs: Set<UUID> = []
+    var titleFocusRequest: UUID?
+    var isSidebarVisible = true
+    var isQuickOpenPresented = false
+    private(set) var saveState: SaveState = .saved
+
+    private(set) var projectURL: URL?
+    private(set) var projectFiles: [ProjectFile] = []
+    private(set) var selectedFileID: String?
+    private(set) var currentFileURL: URL?
+    var presentedAsset: ProjectFile?
+    private(set) var navigationStack: [ProjectFile] = []
 
     var canGoBack: Bool {
         !navigationStack.isEmpty
@@ -55,10 +76,40 @@ final class EditorViewModel: ObservableObject {
     private var projectStore: ProjectStore?
     private var hasUnsavedChanges = false
     private var lastFocusedBlockID: UUID?
+    private var blockSelectionAnchorID: UUID?
+    private var blockSelectionHeadID: UUID?
     private var saveTask: Task<Void, Never>?
+    private var writeTask: Task<Void, Never>?
+    private var saveGeneration = 0
+    private var pendingTitleDraft: String?
+    private var lastProjectFilesRefresh: Date?
     private var terminationObserver: NSObjectProtocol?
     private var activationObserver: NSObjectProtocol?
+    private var isApplyingUndo = false
 
+    /// Installed by the focused block's coordinator so persistence and model
+    /// mutations can publish debounced typing before they read the note.
+    /// Not observed: assigning a closure must never invalidate SwiftUI views.
+    @ObservationIgnored var pendingTextFlush: (() -> Void)?
+    @ObservationIgnored private var pendingTextFlushToken: UUID?
+
+    /// Bumped by `noteDidChange()` at every `note` mutation. Caches below are
+    /// rebuilt lazily when it no longer matches, so a keystroke never pays for
+    /// work it doesn't need. Deliberately observed: views that read the caches
+    /// read this counter, so they stay subscribed to document changes even on
+    /// a cache hit.
+    private var documentRevision = 0
+    @ObservationIgnored private var documentCache: DocumentCache?
+    @ObservationIgnored private var imageLookupCache: [String: CachedFileLookup] = [:]
+
+    private struct DocumentCache {
+        let revision: Int
+        let rows: [VisibleRow]
+        let blocksByID: [UUID: Block]
+        let listNumbersByID: [UUID: Int]
+    }
+
+    private static let imageLookupCacheLimit = 512
     private static let lastProjectPathKey = "Luminotes.lastProjectPath"
     private static let lastSelectedPathKey = "Luminotes.lastSelectedPath"
     private static let attachmentFoldersKey = "Luminotes.attachmentFolders"
@@ -78,8 +129,8 @@ final class EditorViewModel: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
-                self?.saveNow()
+            _ = MainActor.assumeIsolated {
+                self?.saveNowAndWait()
             }
         }
 
@@ -89,14 +140,14 @@ final class EditorViewModel: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.refreshProjectFiles()
+                self?.refreshProjectFilesAfterActivation()
             }
         }
 
         restoreLastProject()
     }
 
-    deinit {
+    isolated deinit {
         if let terminationObserver {
             NotificationCenter.default.removeObserver(terminationObserver)
         }
@@ -104,6 +155,7 @@ final class EditorViewModel: ObservableObject {
             NotificationCenter.default.removeObserver(activationObserver)
         }
         saveTask?.cancel()
+        writeTask?.cancel()
     }
 
     // MARK: - Project presentation
@@ -153,10 +205,62 @@ final class EditorViewModel: ObservableObject {
     // MARK: - Presentation
 
     var visibleBlocks: [Block] {
-        var result: [Block] = []
+        documentCacheSnapshot.rows.map(\.block)
+    }
+
+    /// Visible rows plus their list numbers, resolved in the same single pass.
+    /// `EditorView` iterates these so each row doesn't look up its number.
+    var visibleRows: [VisibleRow] {
+        documentCacheSnapshot.rows
+    }
+
+    func listNumber(for block: Block) -> Int? {
+        guard block.type == .numberedList else { return nil }
+        return documentCacheSnapshot.listNumbersByID[block.id]
+    }
+
+    /// Derived rows, table-cell blocks, and list numbers for the current note.
+    /// Rebuilt at most once per document revision. The cache itself is not
+    /// observed; reading `documentRevision` above keeps views subscribed.
+    private var documentCacheSnapshot: DocumentCache {
+        if let cached = documentCache, cached.revision == documentRevision {
+            return cached
+        }
+        let cache = buildDocumentCache()
+        documentCache = cache
+        return cache
+    }
+
+    private func buildDocumentCache() -> DocumentCache {
+        var rows: [VisibleRow] = []
+        rows.reserveCapacity(note.blocks.count)
+        var blocksByID: [UUID: Block] = [:]
+        blocksByID.reserveCapacity(note.blocks.count)
+        var listNumbersByID: [UUID: Int] = [:]
+        // Numbering per indent level. Mirrors the old backwards walk: deeper
+        // blocks are skipped, a shallower block ends the list, and a block of
+        // another type at the same indent starts over.
+        var listCounters: [Int: Int] = [:]
         var hiddenBelowIndent: Int?
 
         for block in note.blocks {
+            blocksByID[block.id] = block
+
+            if listCounters.contains(where: { $0.key > block.indent }) {
+                listCounters = listCounters.filter { $0.key <= block.indent }
+            }
+
+            let number: Int?
+            if block.type == .numberedList {
+                let next = (listCounters[block.indent] ?? 0) + 1
+                listCounters[block.indent] = next
+                listNumbersByID[block.id] = next
+                number = next
+            } else {
+                listCounters[block.indent] = nil
+                number = nil
+            }
+
             if let hidden = hiddenBelowIndent {
                 if block.indent > hidden {
                     continue
@@ -165,48 +269,58 @@ final class EditorViewModel: ObservableObject {
                 }
             }
 
-            result.append(block)
+            rows.append(VisibleRow(id: block.id, block: block, listNumber: number))
 
             if block.type == .toggle && block.collapsed {
                 hiddenBelowIndent = block.indent
             }
         }
 
-        return result
+        return DocumentCache(
+            revision: documentRevision,
+            rows: rows,
+            blocksByID: blocksByID,
+            listNumbersByID: listNumbersByID
+        )
     }
 
-    func listNumber(for block: Block) -> Int? {
-        guard block.type == .numberedList,
-              let index = note.blocks.firstIndex(where: { $0.id == block.id }) else {
-            return nil
-        }
-
-        var number = 1
-        var cursor = index - 1
-
-        while cursor >= 0 {
-            let previous = note.blocks[cursor]
-            if previous.indent < block.indent { break }
-            if previous.indent == block.indent {
-                if previous.type == .numberedList {
-                    number += 1
-                } else {
-                    break
-                }
-            }
-            cursor -= 1
-        }
-
-        return number
+    private func noteDidChange() {
+        documentRevision &+= 1
     }
 
     var commandTargetBlockID: UUID? {
         focusedBlockID ?? lastFocusedBlockID ?? note.blocks.last?.id
     }
 
+    // MARK: - Pending text
+
+    func installPendingTextFlush(token: UUID, _ flush: @escaping () -> Void) {
+        pendingTextFlushToken = token
+        pendingTextFlush = flush
+    }
+
+    func clearPendingTextFlush(token: UUID) {
+        guard pendingTextFlushToken == token else { return }
+        pendingTextFlushToken = nil
+        pendingTextFlush = nil
+    }
+
+    /// Publishes debounced keystrokes, if any. The coordinator clears its
+    /// pending value before publishing, so repeated or nested calls are no-ops
+    /// and cannot recurse through `scheduleSave`.
+    private func flushPendingEditorText() {
+        pendingTextFlush?()
+    }
+
     // MARK: - Persistence
 
     func saveNow() {
+        flushPendingEditorText()
+        saveTask?.cancel()
+        saveTask = nil
+        if flushPendingTitleDraft() {
+            return
+        }
         saveTask?.cancel()
         saveTask = nil
         guard hasUnsavedChanges else {
@@ -218,8 +332,56 @@ final class EditorViewModel: ObservableObject {
         persist(note: snapshot, fileURL: currentFileURL, projectURL: projectURL)
     }
 
+    /// Final save on quit. Writes synchronously because the process may exit
+    /// before a detached write gets a chance to run.
+    private func saveNowAndWait() {
+        flushPendingEditorText()
+        saveTask?.cancel()
+        saveTask = nil
+        _ = flushPendingTitleDraft()
+        saveTask?.cancel()
+        saveTask = nil
+
+        guard hasUnsavedChanges else { return }
+        var snapshot = note
+        snapshot.updatedAt = Date()
+
+        if projectURL != nil {
+            guard let projectStore, let fileURL = currentFileURL else { return }
+            do {
+                let markdown = MarkdownCodec.body(for: snapshot)
+                _ = try writeProjectMarkdown(markdown, to: fileURL, using: projectStore)
+                if contentMatches(snapshot) {
+                    hasUnsavedChanges = false
+                }
+                saveState = .saved
+            } catch {
+                NSLog("Luminotes: could not save project file: \(error)")
+                saveState = .error
+            }
+        } else {
+            do {
+                try store.save(snapshot)
+                if contentMatches(snapshot) {
+                    hasUnsavedChanges = false
+                }
+                saveState = .saved
+            } catch {
+                NSLog("Luminotes: could not save note: \(error)")
+                saveState = .error
+            }
+        }
+    }
+
     private func scheduleSave() {
-        saveState = .saving
+        // Fold in any debounced typing before snapshotting the note. The
+        // coordinator clears its pending text before publishing, so the
+        // `updateText` → `scheduleSave` call this can trigger sees nothing to
+        // flush and simply cancels/reschedules the same debounce.
+        flushPendingEditorText()
+        if saveState != .saving {
+            saveState = .saving
+        }
         let snapshot = note
         let fileURL = currentFileURL
         let projectURL = projectURL
@@ -232,7 +394,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     private func persist(note snapshot: Note, fileURL: URL?, projectURL: URL?) {
-        var savedNote = snapshot
+        saveGeneration += 1
+        let generation = saveGeneration
 
         if projectURL != nil {
             guard let fileURL, let projectStore else {
@@ -242,47 +405,111 @@ final class EditorViewModel: ObservableObject {
                 return
             }
 
-            do {
-                var targetURL = fileURL
-                let sanitizedTitle = ProjectStore.sanitizedFilename(snapshot.title)
-                let currentStem = fileURL.deletingPathExtension().lastPathComponent
-
-                if !sanitizedTitle.isEmpty, sanitizedTitle != currentStem {
-                    targetURL = try projectStore.renameNote(at: fileURL, to: sanitizedTitle)
-                    savedNote.title = targetURL.deletingPathExtension().lastPathComponent
-                    currentFileURL = targetURL
-                    refreshProjectFiles()
-                    UserDefaults.standard.set(selectedFileID, forKey: Self.lastSelectedPathKey)
-
-                    // Only adopt a generated collision suffix. Never clobber a
-                    // title the user kept typing while the save task was running.
-                    if savedNote.title != sanitizedTitle, note.title == snapshot.title {
-                        note.title = savedNote.title
-                    }
+            // Writes are chained so an older snapshot can never finish after a
+            // newer one. The UI state is applied back on the main actor.
+            let previousWrite = writeTask
+            writeTask = Task.detached(priority: .userInitiated) { [weak self] in
+                await previousWrite?.value
+                do {
+                    let markdown = MarkdownCodec.body(for: snapshot)
+                    let wrote = try self?.writeProjectMarkdown(
+                        markdown,
+                        to: fileURL,
+                        using: projectStore
+                    ) ?? false
+                    guard wrote else { return }
+                    await self?.finishProjectSave(
+                        snapshot: snapshot,
+                        fileURL: fileURL,
+                        generation: generation
+                    )
+                } catch {
+                    NSLog("Luminotes: could not save project file: \(error)")
+                    await self?.failProjectSave(fileURL: fileURL, generation: generation)
                 }
-
-                let markdown = MarkdownCodec.body(for: savedNote)
-                try projectStore.writeMarkdown(markdown, to: targetURL)
-                currentFileURL = targetURL
-                if contentMatches(snapshot) {
-                    hasUnsavedChanges = false
-                }
-                saveState = .saved
-            } catch {
-                NSLog("Luminotes: could not save project file: \(error)")
-                saveState = .error
             }
         } else if projectURL == nil {
-            do {
-                try store.save(savedNote)
-                if contentMatches(snapshot) {
-                    hasUnsavedChanges = false
+            let store = self.store
+            let previousWrite = writeTask
+            writeTask = Task.detached(priority: .userInitiated) { [weak self] in
+                await previousWrite?.value
+                do {
+                    try store.save(snapshot)
+                    await self?.finishNoteSave(snapshot: snapshot, generation: generation)
+                } catch {
+                    NSLog("Luminotes: could not save note: \(error)")
+                    await self?.failSave(generation: generation)
                 }
-                saveState = .saved
-            } catch {
-                NSLog("Luminotes: could not save note: \(error)")
-                saveState = .error
             }
+        }
+    }
+
+    /// Writes markdown on the calling thread while holding the rename lock.
+    /// Returns false when the note was renamed away before the write landed.
+    nonisolated private func writeProjectMarkdown(
+        _ markdown: String,
+        to fileURL: URL,
+        using projectStore: ProjectStore
+    ) throws -> Bool {
+        editorWriteLock.lock()
+        defer { editorWriteLock.unlock() }
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            return false
+        }
+        try projectStore.writeMarkdown(markdown, to: fileURL)
+        return true
+    }
+
+    nonisolated private func renameProjectNote(
+        at fileURL: URL,
+        to title: String,
+        using projectStore: ProjectStore
+    ) throws -> URL {
+        editorWriteLock.lock()
+        defer { editorWriteLock.unlock() }
+        return try projectStore.renameNote(at: fileURL, to: title)
+    }
+
+    private func finishProjectSave(snapshot: Note, fileURL: URL, generation: Int) {
+        guard generation == saveGeneration,
+              currentFileURL?.standardizedFileURL == fileURL.standardizedFileURL else {
+            return
+        }
+        if currentFileURL != fileURL {
+            currentFileURL = fileURL
+        }
+        if contentMatches(snapshot) {
+            hasUnsavedChanges = false
+            if saveState != .saved {
+                saveState = .saved
+            }
+        }
+    }
+
+    private func failProjectSave(fileURL: URL, generation: Int) {
+        guard generation == saveGeneration,
+              currentFileURL?.standardizedFileURL == fileURL.standardizedFileURL else {
+            return
+        }
+        if saveState != .error {
+            saveState = .error
+        }
+    }
+
+    private func finishNoteSave(snapshot: Note, generation: Int) {
+        guard generation == saveGeneration else { return }
+        if contentMatches(snapshot) {
+            hasUnsavedChanges = false
+            if saveState != .saved {
+                saveState = .saved
+            }
+        }
+    }
+
+    private func failSave(generation: Int) {
+        guard generation == saveGeneration else { return }
+        if saveState != .error {
+            saveState = .error
         }
     }
 
@@ -292,22 +519,148 @@ final class EditorViewModel: ObservableObject {
             note.frontmatter == snapshot.frontmatter
     }
 
-    private func mutateNote(_ body: (inout Note) -> Void, save: Bool = true) {
+    private func mutateNote(
+        save: Bool = true,
+        undoable: Bool = true,
+        actionName: String = "Edit",
+        _ body: (inout Note) -> Void
+    ) {
+        // Structural mutations and their undo snapshots must include keystrokes
+        // the editor is still holding back, otherwise undoing a toggle would
+        // also throw away everything typed since the last flush.
+        flushPendingEditorText()
+        let before = note
         var copy = note
         body(&copy)
+
+        guard copy.title != before.title ||
+            copy.blocks != before.blocks ||
+            copy.frontmatter != before.frontmatter else {
+            return
+        }
+
         copy.updatedAt = Date()
         note = copy
+        noteDidChange()
+
+        if undoable, !isApplyingUndo {
+            registerUndo(snapshot: before, actionName: actionName)
+        }
+
         if save {
             hasUnsavedChanges = true
             scheduleSave()
         }
     }
 
+    private var currentUndoManager: UndoManager? {
+        if let manager = NSApp.keyWindow?.firstResponder?.undoManager {
+            return manager
+        }
+        return NSApp.keyWindow?.undoManager ?? NSApp.mainWindow?.undoManager
+    }
+
+    private func registerUndo(snapshot: Note, actionName: String) {
+        guard let undoManager = currentUndoManager else { return }
+        undoManager.registerUndo(withTarget: self) { target in
+            target.restoreSnapshot(snapshot, actionName: actionName)
+        }
+        undoManager.setActionName(actionName)
+    }
+
+    private func restoreSnapshot(_ snapshot: Note, actionName: String) {
+        flushPendingEditorText()
+        let current = note
+        var restored = snapshot
+        restored.updatedAt = Date()
+
+        isApplyingUndo = true
+        note = restored
+        noteDidChange()
+        isApplyingUndo = false
+
+        hasUnsavedChanges = true
+        scheduleSave()
+
+        if let focusedBlockID,
+           !restored.blocks.contains(where: { $0.id == focusedBlockID }) {
+            self.focusedBlockID = nil
+            focusRequest = nil
+        }
+        clearBlockSelection()
+
+        currentUndoManager?.registerUndo(withTarget: self) { target in
+            target.restoreSnapshot(current, actionName: actionName)
+        }
+        currentUndoManager?.setActionName(actionName)
+    }
+
     // MARK: - Text and titles
 
     func setTitle(_ title: String) {
         guard title != note.title else { return }
-        mutateNote { $0.title = title }
+        mutateNote(undoable: false) { $0.title = title }
+    }
+
+    /// Records the title the editor is currently showing without mutating the
+    /// note, so it can be committed before leaving the note.
+    func updateTitleDraft(_ draft: String) {
+        pendingTitleDraft = draft
+    }
+
+    /// Commits a title draft held by the view model. Returns true when the
+    /// file was renamed and a save was queued.
+    @discardableResult
+    private func flushPendingTitleDraft() -> Bool {
+        guard let draft = pendingTitleDraft else { return false }
+        pendingTitleDraft = nil
+        return commitTitle(draft)
+    }
+
+    /// Applies a committed title. In project mode the note's file is renamed
+    /// only when the title is committed, never during autosave.
+    @discardableResult
+    func commitTitle(_ title: String) -> Bool {
+        flushPendingEditorText()
+        if title != note.title {
+            mutateNote(undoable: false) { $0.title = title }
+        }
+
+        guard let projectStore, let fileURL = currentFileURL else { return false }
+
+        let sanitizedTitle = ProjectStore.sanitizedFilename(title)
+        let currentStem = fileURL.deletingPathExtension().lastPathComponent
+        guard !sanitizedTitle.isEmpty, sanitizedTitle != currentStem else { return false }
+
+        do {
+            let targetURL = try renameProjectNote(
+                at: fileURL,
+                to: sanitizedTitle,
+                using: projectStore
+            )
+            let finalTitle = targetURL.deletingPathExtension().lastPathComponent
+
+            // Adopt the name the file actually received, including any
+            // collision suffix ("Note 2").
+            if note.title != finalTitle {
+                note.title = finalTitle
+                noteDidChange()
+            }
+            currentFileURL = targetURL
+            refreshProjectFiles()
+            UserDefaults.standard.set(selectedFileID, forKey: Self.lastSelectedPathKey)
+
+            saveTask?.cancel()
+            saveTask = nil
+            var snapshot = note
+            snapshot.updatedAt = Date()
+            persist(note: snapshot, fileURL: targetURL, projectURL: projectURL)
+            return true
+        } catch {
+            NSLog("Luminotes: could not rename project file: \(error)")
+            saveState = .error
+            return false
+        }
     }
 
     func updateText(_ blockID: UUID, text: RichText) {
@@ -315,7 +668,17 @@ final class EditorViewModel: ObservableObject {
               note.blocks[index].text != text else {
             return
         }
-        mutateNote { $0.blocks[index].text = text }
+
+        // Per-keystroke fast path: swap the one changed block in place instead
+        // of copying the note and deep-comparing every block and rich-text
+        // run. Title and frontmatter are untouched, and text edits stay
+        // non-undoable exactly as before.
+        note.blocks[index].text = text
+        note.updatedAt = Date()
+        noteDidChange()
+
+        hasUnsavedChanges = true
+        scheduleSave()
     }
 
     func toggleTodo(_ blockID: UUID) {
@@ -336,7 +699,9 @@ final class EditorViewModel: ObservableObject {
     // MARK: - Focus
 
     func focusChanged(to blockID: UUID?) {
-        focusedBlockID = blockID
+        if focusedBlockID != blockID {
+            focusedBlockID = blockID
+        }
         if let blockID {
             lastFocusedBlockID = blockID
             if slashMenu?.blockID != blockID {
@@ -368,6 +733,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func focusPrevious(from blockID: UUID) {
+        flushPendingEditorText()
         let visible = visibleBlocks
         guard let index = visible.firstIndex(where: { $0.id == blockID }) else { return }
         for candidate in visible[..<index].reversed() where candidate.type.isFocusableForNavigation {
@@ -377,6 +743,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func focusNext(from blockID: UUID) {
+        flushPendingEditorText()
         let visible = visibleBlocks
         guard let index = visible.firstIndex(where: { $0.id == blockID }) else { return }
         for candidate in visible[(index + 1)...] where candidate.type.isFocusableForNavigation {
@@ -393,7 +760,7 @@ final class EditorViewModel: ObservableObject {
         let indent = note.blocks[index].indent
         let newBlock = Block.make(type, indent: indent)
 
-        mutateNote { $0.blocks.insert(newBlock, at: index + 1) }
+        mutateNote(actionName: "Insert Block") { $0.blocks.insert(newBlock, at: index + 1) }
 
         if type == .divider {
             return insertParagraph(after: newBlock.id)
@@ -410,12 +777,13 @@ final class EditorViewModel: ObservableObject {
         guard let index = note.blocks.firstIndex(where: { $0.id == blockID }) else { return nil }
         let indent = note.blocks[index].indent
         let newBlock = Block.make(.paragraph, indent: indent)
-        mutateNote { $0.blocks.insert(newBlock, at: index + 1) }
+        mutateNote(actionName: "Insert Block") { $0.blocks.insert(newBlock, at: index + 1) }
         requestFocus(newBlock.id, selection: 0)
         return newBlock.id
     }
 
     func appendParagraph() {
+        flushPendingEditorText()
         if let last = note.blocks.last, last.type == .paragraph, last.text.isEmpty {
             requestFocus(last.id, selection: 0)
             return
@@ -430,6 +798,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func turnInto(_ blockID: UUID, type: BlockType) {
+        flushPendingEditorText()
         guard let index = note.blocks.firstIndex(where: { $0.id == blockID }) else { return }
         let block = note.blocks[index]
 
@@ -537,6 +906,7 @@ final class EditorViewModel: ObservableObject {
     /// Returns true when the key press was consumed.
     @discardableResult
     func handleBackspaceAtStart(_ blockID: UUID) -> Bool {
+        flushPendingEditorText()
         guard let index = note.blocks.firstIndex(where: { $0.id == blockID }) else { return false }
         let block = note.blocks[index]
 
@@ -618,7 +988,7 @@ final class EditorViewModel: ObservableObject {
             return
         }
 
-        mutateNote { note in
+        mutateNote(actionName: "Move Block") { note in
             let block = note.blocks.remove(at: sourceIndex)
             let insertionIndex = sourceIndex < targetIndex ? targetIndex - 1 : targetIndex
             note.blocks.insert(block, at: insertionIndex)
@@ -653,11 +1023,12 @@ final class EditorViewModel: ObservableObject {
     }
 
     func duplicateBlock(_ blockID: UUID) {
+        flushPendingEditorText()
         guard let index = note.blocks.firstIndex(where: { $0.id == blockID }) else { return }
         var copy = note.blocks[index]
         copy.id = UUID()
         copy.collapsed = false
-        mutateNote { $0.blocks.insert(copy, at: index + 1) }
+        mutateNote(actionName: "Duplicate Block") { $0.blocks.insert(copy, at: index + 1) }
         if copy.type.isFocusableForNavigation {
             requestFocus(copy.id, selection: copy.text.utf16Count)
         }
@@ -668,7 +1039,7 @@ final class EditorViewModel: ObservableObject {
         let visible = visibleBlocks
         let visibleIndex = visible.firstIndex(where: { $0.id == blockID })
 
-        mutateNote { $0.blocks.remove(at: index) }
+        mutateNote(actionName: "Delete Block") { $0.blocks.remove(at: index) }
 
         if note.blocks.isEmpty {
             let block = Block()
@@ -689,6 +1060,155 @@ final class EditorViewModel: ObservableObject {
                     requestFocus(previous.id, selection: previous.text.utf16Count)
                 }
             }
+        }
+    }
+
+    // MARK: - Multi-block selection
+
+    func isBlockSelected(_ blockID: UUID) -> Bool {
+        selectedBlockIDs.contains(blockID)
+    }
+
+    func beginBlockSelection(anchor: UUID, head: UUID) {
+        blockSelectionAnchorID = anchor
+        blockSelectionHeadID = head
+        updateBlockSelection()
+    }
+
+    func extendBlockSelection(to head: UUID) {
+        guard blockSelectionAnchorID != nil else {
+            beginBlockSelection(anchor: head, head: head)
+            return
+        }
+        guard blockSelectionHeadID != head else { return }
+        blockSelectionHeadID = head
+        updateBlockSelection()
+    }
+
+    func extendBlockSelectionBy(_ offset: Int) {
+        guard let headID = blockSelectionHeadID ?? blockSelectionAnchorID,
+              let index = note.blocks.firstIndex(where: { $0.id == headID }) else {
+            return
+        }
+        let targetIndex = min(max(index + offset, 0), note.blocks.count - 1)
+        blockSelectionHeadID = note.blocks[targetIndex].id
+        updateBlockSelection()
+    }
+
+    private func updateBlockSelection() {
+        guard let anchor = blockSelectionAnchorID,
+              let head = blockSelectionHeadID,
+              let anchorIndex = note.blocks.firstIndex(where: { $0.id == anchor }),
+              let headIndex = note.blocks.firstIndex(where: { $0.id == head }) else {
+            if !selectedBlockIDs.isEmpty {
+                selectedBlockIDs = []
+            }
+            return
+        }
+
+        let range = min(anchorIndex, headIndex)...max(anchorIndex, headIndex)
+        let selection = Set(note.blocks[range].map(\.id))
+        if selection != selectedBlockIDs {
+            selectedBlockIDs = selection
+        }
+    }
+
+    func clearBlockSelection() {
+        if !selectedBlockIDs.isEmpty {
+            selectedBlockIDs = []
+        }
+        blockSelectionAnchorID = nil
+        blockSelectionHeadID = nil
+    }
+
+    func selectAllBlocks() {
+        guard let first = note.blocks.first, let last = note.blocks.last else { return }
+        blockSelectionAnchorID = first.id
+        blockSelectionHeadID = last.id
+        let allIDs = Set(note.blocks.map(\.id))
+        if allIDs != selectedBlockIDs {
+            selectedBlockIDs = allIDs
+        }
+    }
+
+    @discardableResult
+    func copySelectedBlocks() -> Bool {
+        flushPendingEditorText()
+        let blocks = note.blocks.filter { selectedBlockIDs.contains($0.id) }
+        guard !blocks.isEmpty else { return false }
+
+        let text = MarkdownCodec.renderBlocks(blocks)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        return true
+    }
+
+    func cutSelectedBlocks() {
+        guard copySelectedBlocks() else { return }
+        deleteSelectedBlocks()
+    }
+
+    func deleteSelectedBlocks() {
+        guard !selectedBlockIDs.isEmpty else { return }
+
+        let ids = selectedBlockIDs
+        let visible = visibleBlocks
+        let selectedVisibleIndices = visible.indices.filter {
+            ids.contains(visible[$0].id)
+        }
+        let focusTarget: Block? = {
+            guard let first = selectedVisibleIndices.first,
+                  let last = selectedVisibleIndices.last else { return nil }
+            if last + 1 < visible.count { return visible[last + 1] }
+            if first > 0 { return visible[first - 1] }
+            return nil
+        }()
+
+        mutateNote(actionName: "Delete Blocks") { note in
+            note.blocks.removeAll { ids.contains($0.id) }
+            if note.blocks.isEmpty {
+                note.blocks = [Block()]
+            }
+        }
+
+        clearBlockSelection()
+
+        if let focusTarget, focusTarget.type.isFocusableForNavigation {
+            requestFocus(focusTarget.id, selection: 0)
+        } else if let first = note.blocks.first(where: { $0.type.isFocusableForNavigation }) {
+            requestFocus(first.id, selection: 0)
+        }
+    }
+
+    /// The blocks that should travel with a drag started from `blockID`.
+    func dragBlockIDs(from blockID: UUID) -> [UUID] {
+        if selectedBlockIDs.count > 1, selectedBlockIDs.contains(blockID) {
+            return note.blocks
+                .filter { selectedBlockIDs.contains($0.id) }
+                .map(\.id)
+        }
+        return [blockID]
+    }
+
+    func moveBlocks(_ blockIDs: [UUID], before targetID: UUID?) {
+        let ids = Set(blockIDs)
+        guard !ids.isEmpty else { return }
+        if let targetID, ids.contains(targetID) { return }
+
+        let moved = note.blocks.filter { ids.contains($0.id) }
+        guard !moved.isEmpty else { return }
+
+        mutateNote(actionName: ids.count > 1 ? "Move Blocks" : "Move Block") { note in
+            note.blocks.removeAll { ids.contains($0.id) }
+
+            let insertionIndex: Int
+            if let targetID,
+               let index = note.blocks.firstIndex(where: { $0.id == targetID }) {
+                insertionIndex = index
+            } else {
+                insertionIndex = note.blocks.count
+            }
+            note.blocks.insert(contentsOf: moved, at: min(insertionIndex, note.blocks.count))
         }
     }
 
@@ -714,25 +1234,7 @@ final class EditorViewModel: ObservableObject {
             return true
         }
 
-        let mappings: [(String, BlockType)] = [
-            ("###### ", .heading6),
-            ("##### ", .heading5),
-            ("#### ", .heading4),
-            ("### ", .heading3),
-            ("## ", .heading2),
-            ("# ", .heading1),
-            ("``` ", .code),
-            ("$$ ", .math),
-            ("> ", .toggle),
-            ("\" ", .quote),
-            ("- ", .bulletedList),
-            ("* ", .bulletedList),
-            ("+ ", .bulletedList),
-            ("[] ", .todo),
-            ("[ ] ", .todo)
-        ]
-
-        for (prefix, type) in mappings where plain.hasPrefix(prefix) {
+        for (prefix, type) in Self.markdownMappings where plain.hasPrefix(prefix) {
             let range = NSRange(location: 0, length: (prefix as NSString).length)
             let remaining = text.removingUTF16Range(range)
             mutateNote { note in
@@ -762,7 +1264,13 @@ final class EditorViewModel: ObservableObject {
             }
         }
 
-        if let numbered = Self.numberedPrefixLength(in: plain) {
+        // The numbered-list pattern can only match when the text starts with a
+        // digit or an ASCII letter, so skip the regex scan for other keystrokes.
+        if let first = plain.utf16.first,
+           (first >= 48 && first <= 57) ||
+           (first >= 65 && first <= 90) ||
+           (first >= 97 && first <= 122),
+           let numbered = Self.numberedPrefixLength(in: plain) {
             let range = NSRange(location: 0, length: numbered)
             let remaining = text.removingUTF16Range(range)
             mutateNote { note in
@@ -775,9 +1283,30 @@ final class EditorViewModel: ObservableObject {
         return false
     }
 
+    private static let markdownMappings: [(String, BlockType)] = [
+        ("###### ", .heading6),
+        ("##### ", .heading5),
+        ("#### ", .heading4),
+        ("### ", .heading3),
+        ("## ", .heading2),
+        ("# ", .heading1),
+        ("``` ", .code),
+        ("$$ ", .math),
+        ("> ", .toggle),
+        ("\" ", .quote),
+        ("- ", .bulletedList),
+        ("* ", .bulletedList),
+        ("+ ", .bulletedList),
+        ("[] ", .todo),
+        ("[ ] ", .todo)
+    ]
+
+    private static let numberedPrefixRegex = try? NSRegularExpression(
+        pattern: "^(?:[0-9]+|[a-zA-Z]|[ivxlcdmIVXLCDM]+)\\. "
+    )
+
     private static func numberedPrefixLength(in text: String) -> Int? {
-        let pattern = "^(?:[0-9]+|[a-zA-Z]|[ivxlcdmIVXLCDM]+)\\. "
-        guard let regex = try? NSRegularExpression(pattern: pattern),
+        guard let regex = numberedPrefixRegex,
               let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) else {
             return nil
         }
@@ -826,6 +1355,9 @@ final class EditorViewModel: ObservableObject {
     }
 
     func chooseSlashCommand(_ command: SlashCommand) {
+        // The command rewrites the block's text from the model; fold in any
+        // debounced keystrokes (e.g. the command's query) first.
+        flushPendingEditorText()
         guard let state = slashMenu else { return }
         slashMenu = nil
         applySlashCommand(command, blockID: state.blockID, removing: state.range)
@@ -921,7 +1453,6 @@ final class EditorViewModel: ObservableObject {
             guard let projectStore, let currentFileURL else {
                 let alert = NSAlert()
                 alert.messageText = "Open a project to insert a PDF"
-                alert.informativeText = "PDF blocks are copied into the project's attachment folder."
                 alert.runModal()
                 mutateNote { $0.blocks[index].text = cleanedText }
                 return
@@ -991,11 +1522,11 @@ final class EditorViewModel: ObservableObject {
             return
         }
         table.setCell(row: row, column: column, value: value)
-        mutateNote { $0.blocks[index].table = table }
+        mutateNote(undoable: false) { $0.blocks[index].table = table }
     }
 
     func tableCell(blockID: UUID, row: Int, column: Int) -> String {
-        guard let block = note.blocks.first(where: { $0.id == blockID }),
+        guard let block = documentCacheSnapshot.blocksByID[blockID],
               let table = block.table else {
             return ""
         }
@@ -1034,32 +1565,52 @@ final class EditorViewModel: ObservableObject {
         if let asset = block.imageAsset {
             return store.imageURL(for: asset)
         }
-        if let path = block.imagePath, let projectStore {
-            if let resolved = projectStore.resolveImagePath(path, relativeTo: currentFileURL) {
-                if FileManager.default.fileExists(atPath: resolved.path) {
-                    return resolved
-                }
-                if let found = projectStore.findFile(named: path) {
-                    return found
-                }
-                return resolved
-            }
+        guard let path = block.imagePath, let projectStore,
+              let resolved = projectStore.resolveImagePath(path, relativeTo: currentFileURL) else {
+            return nil
         }
-        return nil
+        if FileManager.default.fileExists(atPath: resolved.path) {
+            return resolved
+        }
+        return cachedFileLookup(named: path, using: projectStore) ?? resolved
     }
 
     func pdfURL(for block: Block) -> URL? {
-        guard let path = block.pdfPath, let projectStore else { return nil }
-        if let resolved = projectStore.resolveImagePath(path, relativeTo: currentFileURL) {
-            if FileManager.default.fileExists(atPath: resolved.path) {
-                return resolved
-            }
-            if let found = projectStore.findFile(named: path) {
-                return found
-            }
+        guard let path = block.pdfPath, let projectStore,
+              let resolved = projectStore.resolveImagePath(path, relativeTo: currentFileURL) else {
+            return nil
+        }
+        if FileManager.default.fileExists(atPath: resolved.path) {
             return resolved
         }
-        return nil
+        return cachedFileLookup(named: path, using: projectStore) ?? resolved
+    }
+
+    /// `findFile(named:)` enumerates the whole project, so remember its result
+    /// for views that resolve the same missing path on every body pass. The
+    /// cheap existence check above still runs each time, preserving what the
+    /// callers returned before.
+    private func cachedFileLookup(named path: String, using projectStore: ProjectStore) -> URL? {
+        let key = projectStore.folderURL.standardizedFileURL.path + "\u{0}" + path
+        if let cached = imageLookupCache[key] {
+            switch cached {
+            case .found(let url):
+                return url
+            case .missing:
+                return nil
+            }
+        }
+
+        let found = projectStore.findFile(named: path)
+        if imageLookupCache.count >= Self.imageLookupCacheLimit {
+            imageLookupCache.removeAll(keepingCapacity: true)
+        }
+        if let found {
+            imageLookupCache[key] = .found(found)
+        } else {
+            imageLookupCache[key] = .missing
+        }
+        return found
     }
 
     func importDroppedFiles(_ urls: [URL], before targetID: UUID?) {
@@ -1244,7 +1795,7 @@ final class EditorViewModel: ObservableObject {
         guard currentFileURL?.standardizedFileURL == url.standardizedFileURL else {
             return false
         }
-        mutateNote { note in
+        mutateNote(undoable: false) { note in
             let base = note.frontmatter ?? "---\n---\n"
             note.frontmatter = DatabaseStore.updatingFrontmatter(
                 base,
@@ -1258,7 +1809,7 @@ final class EditorViewModel: ObservableObject {
     /// value is written to frontmatter and saved with the note.
     func setNoteDatabaseValue(_ value: String, for property: DatabaseProperty) {
         guard !property.type.isComputed else { return }
-        mutateNote { note in
+        mutateNote(undoable: false) { note in
             let base = note.frontmatter ?? "---\n---\n"
             note.frontmatter = DatabaseStore.updatingFrontmatter(
                 base,
@@ -1277,7 +1828,6 @@ final class EditorViewModel: ObservableObject {
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.canCreateDirectories = false
-        panel.message = "Choose a folder of Markdown files."
         panel.directoryURL = projectURL
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
@@ -1290,7 +1840,6 @@ final class EditorViewModel: ObservableObject {
               isDirectory.boolValue else {
             let alert = NSAlert()
             alert.messageText = "Could not open project"
-            alert.informativeText = "Please choose a folder."
             alert.runModal()
             return
         }
@@ -1303,6 +1852,7 @@ final class EditorViewModel: ObservableObject {
         currentFileURL = nil
         selectedFileID = nil
         focusedBlockID = nil
+        clearBlockSelection()
         slashMenu = nil
         dropTarget = nil
         navigationStack.removeAll()
@@ -1316,14 +1866,17 @@ final class EditorViewModel: ObservableObject {
         currentFileURL = nil
         selectedFileID = nil
         note = Note(title: "Untitled", blocks: [Block()])
+        noteDidChange()
         hasUnsavedChanges = false
         saveState = .saved
     }
 
     func closeProject() {
+        flushPendingEditorText()
         saveNow()
         projectURL = nil
         projectStore = nil
+        imageLookupCache.removeAll(keepingCapacity: true)
         projectFiles = []
         selectedFileID = nil
         currentFileURL = nil
@@ -1335,8 +1888,11 @@ final class EditorViewModel: ObservableObject {
             note = .welcome
             try? store.save(note)
         }
+        noteDidChange()
 
         focusedBlockID = nil
+
+        clearBlockSelection()
         focusRequest = nil
         slashMenu = nil
         dropTarget = nil
@@ -1350,27 +1906,80 @@ final class EditorViewModel: ObservableObject {
     }
 
     func refreshProjectFiles() {
+        lastProjectFilesRefresh = Date()
+        // A refreshed listing can change where a missing file resolves.
+        imageLookupCache.removeAll(keepingCapacity: true)
+
         guard let projectStore else {
-            projectFiles = []
+            if !projectFiles.isEmpty {
+                projectFiles = []
+            }
             return
         }
 
         do {
             let files = try projectStore.listProjectFiles()
-            projectFiles = files
-
-            if let currentFileURL,
-               let match = files.first(where: {
-                   $0.url.standardizedFileURL == currentFileURL.standardizedFileURL
-               }) {
-                selectedFileID = match.id
-            } else if let selectedFileID,
-                      !files.contains(where: { $0.id == selectedFileID }) {
-                self.selectedFileID = nil
-            }
+            applyProjectFiles(files)
         } catch {
             NSLog("Luminotes: could not list project files: \(error)")
         }
+    }
+
+    /// Applies a freshly scanned file list, publishing only when it changed.
+    private func applyProjectFiles(_ files: [ProjectFile]) {
+        if files != projectFiles {
+            projectFiles = files
+        }
+
+        if let currentFileURL,
+           let match = files.first(where: {
+               $0.url.standardizedFileURL == currentFileURL.standardizedFileURL
+           }) {
+            if selectedFileID != match.id {
+                selectedFileID = match.id
+            }
+        } else if let selectedFileID,
+                  !files.contains(where: { $0.id == selectedFileID }) {
+            self.selectedFileID = nil
+        }
+    }
+
+    /// Refreshes the project listing when the app becomes active, at most once
+    /// every couple of seconds, and off the main thread to keep activation
+    /// responsive on large folders.
+    private func refreshProjectFilesAfterActivation() {
+        let now = Date()
+        if let lastProjectFilesRefresh,
+           now.timeIntervalSince(lastProjectFilesRefresh) < 2 {
+            return
+        }
+        lastProjectFilesRefresh = now
+
+        guard let projectStore else {
+            if !projectFiles.isEmpty {
+                projectFiles = []
+            }
+            return
+        }
+
+        let folderURL = projectStore.folderURL
+        Task.detached(priority: .utility) { [weak self] in
+            do {
+                let files = try projectStore.listProjectFiles()
+                await self?.applyProjectFiles(files, for: folderURL)
+            } catch {
+                NSLog("Luminotes: could not list project files: \(error)")
+            }
+        }
+    }
+
+    /// Applies a background scan only if it still belongs to the open project.
+    private func applyProjectFiles(_ files: [ProjectFile], for folderURL: URL) {
+        guard projectURL?.standardizedFileURL == folderURL.standardizedFileURL else {
+            return
+        }
+        imageLookupCache.removeAll(keepingCapacity: true)
+        applyProjectFiles(files)
     }
 
     func openFile(_ file: ProjectFile) {
@@ -1409,8 +2018,19 @@ final class EditorViewModel: ObservableObject {
     }
 
     private func openFile(_ file: ProjectFile, skipSave: Bool) {
+        // Never replace a note while a keystroke is still only in the text
+        // view. This also covers the skipSave callers.
+        flushPendingEditorText()
+        let urlBeforeSave = currentFileURL
         if !skipSave {
             saveNow()
+        }
+
+        // Clicking the note that is already open should not reload it from
+        // disk: the just-committed save may still be writing in the background.
+        if let urlBeforeSave,
+           urlBeforeSave.standardizedFileURL == file.url.standardizedFileURL {
+            return
         }
 
         guard let projectStore else { return }
@@ -1435,6 +2055,7 @@ final class EditorViewModel: ObservableObject {
                 blocks: document.blocks,
                 frontmatter: document.frontmatter
             )
+            noteDidChange()
             currentFileURL = targetURL
             refreshProjectFiles()
             selectedFileID = projectFiles.first(where: {
@@ -1442,6 +2063,8 @@ final class EditorViewModel: ObservableObject {
             })?.id ?? file.relativePath
 
             focusedBlockID = nil
+
+            clearBlockSelection()
             lastFocusedBlockID = nil
             slashMenu = nil
             focusRequest = nil
@@ -1551,6 +2174,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     private func restoreLastProject() {
+        flushPendingEditorText()
         guard let path = UserDefaults.standard.string(forKey: Self.lastProjectPathKey) else { return }
         let url = URL(fileURLWithPath: path).standardizedFileURL
         var isDirectory: ObjCBool = false
@@ -1573,6 +2197,7 @@ final class EditorViewModel: ObservableObject {
             currentFileURL = nil
             selectedFileID = nil
             note = Note(title: "Untitled", blocks: [Block()])
+            noteDidChange()
             hasUnsavedChanges = false
             saveState = .saved
             return
@@ -1591,11 +2216,14 @@ final class EditorViewModel: ObservableObject {
     }
 
     private func newScratchNote() {
+        flushPendingEditorText()
         saveNow()
         let fresh = Note(title: "Untitled", blocks: [Block()])
         note = fresh
+        noteDidChange()
         lastFocusedBlockID = fresh.blocks.first?.id
         focusedBlockID = nil
+        clearBlockSelection()
         slashMenu = nil
         hasUnsavedChanges = true
         scheduleSave()
@@ -1605,6 +2233,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func exportMarkdown() {
+        flushPendingEditorText()
         let panel = NSSavePanel()
         let safeTitle = note.title
             .trimmingCharacters(in: .whitespacesAndNewlines)

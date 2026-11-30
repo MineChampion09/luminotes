@@ -3,11 +3,12 @@ import SwiftUI
 import SwiftUIMath
 
 struct MathBlockView: View {
-    @ObservedObject var viewModel: EditorViewModel
+    let viewModel: EditorViewModel
     let block: Block
     @State private var isEditing = false
     @State private var draft = ""
     @State private var mathImage: NSImage?
+    @State private var previewTask: Task<Void, Never>?
     @Environment(\.colorScheme) private var colorScheme
 
     private var latex: String {
@@ -71,7 +72,7 @@ struct MathBlockView: View {
             refreshImage()
         }
         .onChange(of: draft) { _, _ in
-            refreshImage()
+            schedulePreviewRefresh()
         }
         .onChange(of: isEditing) { _, editing in
             if !editing {
@@ -89,6 +90,8 @@ struct MathBlockView: View {
     }
 
     private func refreshImage() {
+        previewTask?.cancel()
+        previewTask = nil
         guard !displayedLatex.isEmpty else {
             mathImage = nil
             return
@@ -99,6 +102,17 @@ struct MathBlockView: View {
             color: .luminotesPrimaryText,
             displayStyle: true
         )
+    }
+
+    /// Rasterizing the equation is expensive, so typing only refreshes the
+    /// preview once the user pauses. Closing the popover refreshes immediately.
+    private func schedulePreviewRefresh() {
+        previewTask?.cancel()
+        previewTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            refreshImage()
+        }
     }
 
     private var editorPopover: some View {
@@ -125,9 +139,6 @@ struct MathBlockView: View {
             )
 
             HStack {
-                Text("Changes update live · press Done to save")
-                    .font(.system(size: 10))
-                    .foregroundStyle(Palette.tertiaryText)
                 Spacer()
                 Button("Cancel") {
                     isEditing = false
