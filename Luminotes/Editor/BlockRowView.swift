@@ -202,7 +202,7 @@ struct BlockRowView: View, Equatable {
             MathBlockView(viewModel: viewModel, block: block)
 
         case .image:
-            ImageBlockView(viewModel: viewModel, block: block, focusRequest: focusRequest)
+            ImageBlockView(viewModel: viewModel, block: block)
 
         case .pdf:
             PDFBlockView(viewModel: viewModel, block: block)
@@ -439,7 +439,6 @@ private struct CodeBlockView: View {
 private struct ImageBlockView: View {
     @ObservedObject var viewModel: EditorViewModel
     let block: Block
-    let focusRequest: FocusRequest?
     @State private var image: NSImage?
     @State private var isViewingImage = false
     @State private var loadToken = UUID()
@@ -451,27 +450,17 @@ private struct ImageBlockView: View {
     }()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            VStack(spacing: 0) {
-                header
+        VStack(spacing: 0) {
+            header
 
-                Rectangle()
-                    .fill(Palette.border)
-                    .frame(height: 1)
+            Rectangle()
+                .fill(Palette.border)
+                .frame(height: 1)
 
-                imageContent
-            }
-            .glassPanel(cornerRadius: 8)
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-            RichTextEditor(
-                viewModel: viewModel,
-                block: block,
-                placeholder: "Write a caption…",
-                minHeight: 20,
-                focusRequest: focusRequest
-            )
+            imageContent
         }
+        .glassPanel(cornerRadius: 8)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .onAppear(perform: loadImage)
         .onChange(of: block.imageAsset) { _, _ in
             loadImage()

@@ -93,7 +93,7 @@ enum BlockType: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var hasTextEditor: Bool {
         switch self {
-        case .divider, .table, .pdf, .mermaid, .database:
+        case .divider, .table, .pdf, .mermaid, .database, .image:
             return false
         default:
             return true
@@ -111,7 +111,7 @@ enum BlockType: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var isFocusableForNavigation: Bool {
         switch self {
-        case .divider, .table, .pdf, .mermaid, .database:
+        case .divider, .table, .pdf, .mermaid, .database, .image:
             return false
         default:
             return true
@@ -135,8 +135,7 @@ enum BlockType: String, Codable, CaseIterable, Identifiable, Sendable {
         case .callout: return "Write something…"
         case .code: return "Code"
         case .math: return "E = mc²"
-        case .image: return "Write a caption…"
-        case .pdf, .mermaid, .divider, .table, .database: return ""
+        case .pdf, .mermaid, .divider, .table, .database, .image: return ""
         }
     }
 }
