@@ -1186,9 +1186,6 @@ final class BlockTextContainerView: NSView {
     let textView: BlockTextView
     var blockID: UUID?
     var minimumHeight: CGFloat = 26
-    /// Installed by the virtualized editor table so a reflow can invalidate just
-    /// that block's row height. Only one editor exists at a time.
-    static var onHeightChange: ((UUID, CGFloat) -> Void)?
     /// Layout inputs mirrored from the model by the coordinator. They are only
     /// committed when text is applied, so they always describe the attributed
     /// string currently in `textView`.
@@ -1201,8 +1198,6 @@ final class BlockTextContainerView: NSView {
     private var cachedHeight: CGFloat = 0
     private var cachedWidth: CGFloat = 0
     private var heightDirty = true
-    private var lastReportedHeight: CGFloat?
-    private var heightReportScheduled = false
 
     init(textView: BlockTextView) {
         self.textView = textView
@@ -1225,7 +1220,6 @@ final class BlockTextContainerView: NSView {
     override func invalidateIntrinsicContentSize() {
         heightDirty = true
         super.invalidateIntrinsicContentSize()
-        scheduleHeightReport()
     }
 
     /// Keystrokes usually don't reflow a block, so measure first and only tell
@@ -1240,35 +1234,7 @@ final class BlockTextContainerView: NSView {
         let newHeight = requiredHeight(for: width)
         guard abs(newHeight - previousHeight) > 0.5 else { return false }
         super.invalidateIntrinsicContentSize()
-        reportHeightChange(newHeight)
         return true
-    }
-
-    /// Measuring is deferred so the invalidate can be called from inside a
-    /// layout pass without re-entering text layout.
-    private func scheduleHeightReport() {
-        guard !heightReportScheduled else { return }
-        heightReportScheduled = true
-        DispatchQueue.main.async { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.heightReportScheduled = false
-                guard self.window != nil else { return }
-                let width = self.bounds.width > 1
-                    ? self.bounds.width
-                    : (self.cachedWidth > 1 ? self.cachedWidth : 640)
-                self.reportHeightChange(self.requiredHeight(for: width))
-            }
-        }
-    }
-
-    private func reportHeightChange(_ height: CGFloat) {
-        guard let blockID else { return }
-        if let lastReportedHeight, abs(height - lastReportedHeight) <= 0.5 {
-            return
-        }
-        lastReportedHeight = height
-        Self.onHeightChange?(blockID, height)
     }
 
     override func layout() {

@@ -63,6 +63,11 @@ struct BlockRowView: View, Equatable {
                     .padding(.horizontal, 4)
             }
         }
+        .overlay(alignment: .topLeading) {
+            if let slashMenu {
+                SlashMenuOverlay(viewModel: viewModel, menu: slashMenu)
+            }
+        }
         .contextMenu {
             Menu("Turn into") {
                 ForEach(BlockType.allCases.filter { $0 != .pdf && $0 != .database }) { type in
@@ -359,6 +364,57 @@ struct BlockRowView: View, Equatable {
 
 }
 
+/// Positions the slash menu next to the row that owns it. The old
+/// implementation tracked every realized row's frame through a preference so
+/// this overlay could live at the editor level; anchoring it to the owning row
+/// keeps the same visual placement without any per-row preference traffic.
+private struct SlashMenuOverlay: View {
+    let viewModel: EditorViewModel
+    let menu: SlashMenuState
+
+    @Environment(\.editorViewportSize) private var viewportSize
+
+    private static let menuWidth: CGFloat = 326
+    private static let maxMenuContentHeight: CGFloat = 342
+    private static let viewportPadding: CGFloat = 8
+    private static let rowGap: CGFloat = 6
+
+    var body: some View {
+        GeometryReader { proxy in
+            let rowFrame = proxy.frame(in: .named("EditorViewport"))
+            let chromeHeight = SlashCommandMenuView.chromeHeight
+            let contentEstimate = SlashCommandMenuView.estimatedContentHeight(for: menu.query)
+            let estimatedTotal = min(contentEstimate, Self.maxMenuContentHeight) + chromeHeight
+            let spaceBelow = viewportSize.height - rowFrame.maxY - 10
+            let spaceAbove = rowFrame.minY - 10
+            let placeAbove = spaceBelow < estimatedTotal && spaceAbove > spaceBelow
+            let available = max(placeAbove ? spaceAbove : spaceBelow, 0)
+            let maxContent = max(80, min(Self.maxMenuContentHeight, available - chromeHeight))
+            let visibleContent = min(contentEstimate, maxContent)
+            let totalHeight = visibleContent + chromeHeight
+            let x = min(
+                max(Self.viewportPadding, rowFrame.minX + 66),
+                max(Self.viewportPadding, viewportSize.width - Self.menuWidth - Self.viewportPadding)
+            )
+            let desiredY = placeAbove
+                ? rowFrame.minY - totalHeight - Self.rowGap
+                : rowFrame.maxY + Self.rowGap
+            let y = min(
+                max(Self.viewportPadding, desiredY),
+                max(Self.viewportPadding, viewportSize.height - totalHeight - Self.viewportPadding)
+            )
+
+            SlashCommandMenuView(
+                viewModel: viewModel,
+                menu: menu,
+                maxContentHeight: maxContent
+            )
+            .offset(x: x - rowFrame.minX, y: y - rowFrame.minY)
+        }
+        .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
+    }
+}
+
 private struct DividerBlockView: View {
     var body: some View {
         Rectangle()
@@ -442,7 +498,7 @@ private struct CodeBlockView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 2)
         }
-        .opaquePanel(cornerRadius: 8, fill: Palette.code)
+        .glassPanel(cornerRadius: 8)
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .onHover { hovering in
             withAnimation(.easeOut(duration: 0.1)) {
@@ -476,7 +532,7 @@ private struct ImageBlockView: View {
 
             imageContent
         }
-        .opaquePanel(cornerRadius: 8, fill: Palette.code)
+        .glassPanel(cornerRadius: 8)
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .onAppear(perform: reloadImage)
         .onChange(of: block.imageAsset) { _, _ in
@@ -767,7 +823,7 @@ private struct TableBlockView: View {
                         }
                     }
                 }
-                .opaquePanel(cornerRadius: 6)
+                .glassPanel(cornerRadius: 6)
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
             .background(
