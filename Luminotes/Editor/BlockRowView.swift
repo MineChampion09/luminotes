@@ -498,7 +498,7 @@ private struct CodeBlockView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 2)
         }
-        .glassPanel(cornerRadius: 8)
+        .opaquePanel(cornerRadius: 8, fill: Palette.code)
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .onHover { hovering in
             withAnimation(.easeOut(duration: 0.1)) {
@@ -532,7 +532,7 @@ private struct ImageBlockView: View {
 
             imageContent
         }
-        .glassPanel(cornerRadius: 8)
+        .opaquePanel(cornerRadius: 8, fill: Palette.code)
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .onAppear(perform: reloadImage)
         .onChange(of: block.imageAsset) { _, _ in
@@ -823,7 +823,7 @@ private struct TableBlockView: View {
                         }
                     }
                 }
-                .glassPanel(cornerRadius: 6)
+                .opaquePanel(cornerRadius: 6)
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
             .background(
