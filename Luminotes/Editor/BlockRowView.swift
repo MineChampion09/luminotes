@@ -9,7 +9,6 @@ struct BlockRowView: View, Equatable {
     let slashMenu: SlashMenuState?
     let dropBefore: Bool
     let focusRequest: FocusRequest?
-    let isBlockSelected: Bool
 
     @State private var isHovering = false
 
@@ -23,7 +22,6 @@ struct BlockRowView: View, Equatable {
             lhs.slashMenu == rhs.slashMenu &&
             lhs.dropBefore == rhs.dropBefore &&
             lhs.focusRequest == rhs.focusRequest &&
-            lhs.isBlockSelected == rhs.isBlockSelected &&
             lhs.viewModel === rhs.viewModel
     }
 
@@ -56,13 +54,6 @@ struct BlockRowView: View, Equatable {
             }
         }
         .background(BlockFrameReporter(blockID: block.id))
-        .background {
-            if isBlockSelected {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color.accentColor.opacity(0.12))
-                    .padding(.horizontal, 4)
-            }
-        }
         .overlay(alignment: .topLeading) {
             if let slashMenu {
                 SlashMenuOverlay(viewModel: viewModel, menu: slashMenu)

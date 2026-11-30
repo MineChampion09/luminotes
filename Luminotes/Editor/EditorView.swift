@@ -356,6 +356,11 @@ struct EditorView: View {
             blockRow(for: row.block, number: row.listNumber)
                 .equatable()
                 .padding(.trailing, 66)
+                .background {
+                    if viewModel.isBlockSelected(row.block.id) {
+                        Color.accentColor.opacity(0.12)
+                    }
+                }
                 .zIndex(viewModel.slashMenu?.blockID == row.block.id ? 1 : 0)
                 .id(row.id)
         }
@@ -373,8 +378,7 @@ struct EditorView: View {
             dropBefore: viewModel.dropTarget == .before(block.id),
             focusRequest: viewModel.focusRequest?.blockID == block.id
                 ? viewModel.focusRequest
-                : nil,
-            isBlockSelected: viewModel.isBlockSelected(block.id)
+                : nil
         )
     }
 
@@ -495,6 +499,8 @@ private struct BlockSelectionMonitor: NSViewRepresentable {
         private var editorBounds: CGRect?
         private var startsInText = false
         private var isBlockDragging = false
+        private var suppressedTextViews: [BlockTextView] = []
+        private var ignoreNextMouseUp = false
         private var lastPollPoint: NSPoint?
         private var lastDragBlockID: UUID?
 
@@ -570,6 +576,10 @@ private struct BlockSelectionMonitor: NSViewRepresentable {
             case .leftMouseDragged:
                 return handleMouseDragged(event, in: window)
             case .leftMouseUp:
+                if ignoreNextMouseUp {
+                    ignoreNextMouseUp = false
+                    return event
+                }
                 stopDragPolling()
                 return event
             case .keyDown:
@@ -692,6 +702,7 @@ private struct BlockSelectionMonitor: NSViewRepresentable {
             if marquee.rect != nil {
                 marquee.rect = nil
             }
+            restoreTextSelection()
             isBlockDragging = false
         }
 
@@ -730,13 +741,13 @@ private struct BlockSelectionMonitor: NSViewRepresentable {
                         lastDragBlockID = current
                         viewModel.extendBlockSelection(to: current)
                     }
+                    clearSuppressedSelections()
                     updateMarquee(to: windowPoint, in: window)
                 } else if current != anchor || shouldStartImmediately(at: windowPoint) {
                     isBlockDragging = true
                     lastDragBlockID = current
-                    if let textView = window.firstResponder as? NSTextView {
-                        textView.setSelectedRange(NSRange(location: 0, length: 0))
-                    }
+                    suppressTextSelection(in: window)
+                    endTextTracking(in: window)
                     window.makeFirstResponder(nil)
                     viewModel.beginBlockSelection(anchor: anchor, head: current)
                     updateMarquee(to: windowPoint, in: window)
@@ -807,6 +818,66 @@ private struct BlockSelectionMonitor: NSViewRepresentable {
             }
             let localPoint = monitorView.convert(point, from: nil)
             return hypot(localPoint.x - start.x, localPoint.y - start.y) > 2
+        }
+
+        private func suppressTextSelection(in window: NSWindow) {
+            let textViews = BlockTextRegistry.shared.allTextViews.filter {
+                $0.window === window && !$0.isHiddenOrHasHiddenAncestor
+            }
+            suppressedTextViews = textViews
+
+            for textView in textViews {
+                textView.setSelectedRange(
+                    NSRange(location: 0, length: 0),
+                    affinity: .downstream,
+                    stillSelecting: false
+                )
+                textView.isSelectable = false
+                textView.needsDisplay = true
+            }
+        }
+
+        private func endTextTracking(in window: NSWindow) {
+            let location = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+            guard let event = NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: location,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 0
+            ) else {
+                return
+            }
+            ignoreNextMouseUp = true
+            NSApp.postEvent(event, atStart: false)
+        }
+
+        private func restoreTextSelection() {
+            for textView in suppressedTextViews {
+                textView.setSelectedRange(
+                    NSRange(location: 0, length: 0),
+                    affinity: .downstream,
+                    stillSelecting: false
+                )
+                textView.isSelectable = true
+                textView.needsDisplay = true
+            }
+            suppressedTextViews = []
+        }
+
+        private func clearSuppressedSelections() {
+            for textView in suppressedTextViews where textView.selectedRange().length > 0 {
+                textView.setSelectedRange(
+                    NSRange(location: 0, length: 0),
+                    affinity: .downstream,
+                    stillSelecting: false
+                )
+                textView.needsDisplay = true
+            }
         }
 
         private func shouldStartImmediately(at point: NSPoint) -> Bool {

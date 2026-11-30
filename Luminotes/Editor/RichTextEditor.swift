@@ -1124,6 +1124,34 @@ final class BlockTextView: NSTextView {
 
     override var acceptsFirstResponder: Bool { true }
 
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        guard accepted else { return false }
+
+        for other in BlockTextRegistry.shared.allTextViews where other !== self {
+            other.clearInactiveSelection()
+        }
+        return true
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        guard resigned else { return false }
+        clearInactiveSelection()
+        return true
+    }
+
+    private func clearInactiveSelection() {
+        setSelectedRange(
+            NSRange(location: 0, length: 0),
+            affinity: .downstream,
+            stillSelecting: false
+        )
+        isSelectable = false
+        isSelectable = true
+        needsDisplay = true
+    }
+
     override func keyDown(with event: NSEvent) {
         if onKeyDown?(event) == true { return }
         super.keyDown(with: event)
@@ -1182,6 +1210,21 @@ final class BlockTextView: NSTextView {
     }
 }
 
+@MainActor
+final class BlockTextRegistry {
+    static let shared = BlockTextRegistry()
+
+    private let views = NSHashTable<BlockTextView>.weakObjects()
+
+    func register(_ view: BlockTextView) {
+        views.add(view)
+    }
+
+    var allTextViews: [BlockTextView] {
+        views.allObjects.filter { $0.window != nil }
+    }
+}
+
 final class BlockTextContainerView: NSView {
     let textView: BlockTextView
     var blockID: UUID?
@@ -1203,6 +1246,7 @@ final class BlockTextContainerView: NSView {
         self.textView = textView
         super.init(frame: .zero)
         addSubview(textView)
+        BlockTextRegistry.shared.register(textView)
     }
 
     @available(*, unavailable)
