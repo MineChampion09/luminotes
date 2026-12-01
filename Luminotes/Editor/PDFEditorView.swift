@@ -107,7 +107,9 @@ struct PDFEditorView: View {
             PDFEditorKeyMonitor(
                 onUndo: undo,
                 onRedo: redo,
-                onDelete: deleteSelectedAnnotationIfPossible
+                onDelete: deleteSelectedAnnotationIfPossible,
+                onCopy: copySelectedBox,
+                onPaste: pasteTextBox
             )
             .allowsHitTesting(false)
         }
@@ -606,6 +608,94 @@ struct PDFEditorView: View {
         annotations.textBoxes[index] = updated
     }
 
+    private static let textBoxPasteboardType = NSPasteboard.PasteboardType(
+        "com.luminotes.pdf-textbox"
+    )
+
+    @discardableResult
+    private func copySelectedBox() -> Bool {
+        guard let box = selectedBox else { return false }
+
+        // If the box is still being edited, commit its draft first so the
+        // copied data contains the text the user sees.
+        if editingBoxID == box.id {
+            let boxID = box.id
+            editingBoxID = nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                guard selectedBoxID == boxID else { return }
+                performCopySelectedBox()
+            }
+            return true
+        }
+
+        performCopySelectedBox()
+        return true
+    }
+
+    private func performCopySelectedBox() {
+        guard let box = selectedBox else { return }
+
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+
+        if let data = try? JSONEncoder().encode(box) {
+            pasteboard.setData(data, forType: Self.textBoxPasteboardType)
+        }
+        // Also expose the text so the box can be pasted into other apps.
+        pasteboard.setString(box.text, forType: .string)
+    }
+
+    @discardableResult
+    private func pasteTextBox() -> Bool {
+        let pasteboard = NSPasteboard.general
+
+        if let data = pasteboard.data(forType: Self.textBoxPasteboardType),
+           let copied = try? JSONDecoder().decode(PDFTextBox.self, from: data) {
+            var box = copied
+            box.id = UUID()
+            box.page = max(0, currentPage - 1)
+            let offset: CGFloat = 0.02
+            box.x = min(max(0, copied.x + offset), max(0, 1 - copied.width))
+            box.y = min(max(0, copied.y + offset), max(0, 1 - copied.height))
+
+            recordUndo()
+            annotations.textBoxes.append(box)
+            selectPastedBox(box)
+            return true
+        }
+
+        guard let text = pasteboard.string(forType: .string),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+
+        let width = 0.3
+        let height = 0.12
+        let box = PDFTextBox(
+            page: max(0, currentPage - 1),
+            x: min(0.2, 1 - width),
+            y: min(0.2, 1 - height),
+            width: width,
+            height: height,
+            text: text
+        )
+
+        recordUndo()
+        annotations.textBoxes.append(box)
+        selectPastedBox(box)
+        return true
+    }
+
+    private func selectPastedBox(_ box: PDFTextBox) {
+        selectedBoxID = box.id
+        selectedMathBoxID = nil
+        editingBoxID = nil
+        isTextOptionsPresented = false
+        isMathOptionsPresented = false
+        isPlacingTextBox = false
+        isPlacingMathBox = false
+    }
+
     private func deleteSelectedBox() {
         guard let selectedBoxID else { return }
         recordUndo()
@@ -840,6 +930,8 @@ private struct PDFEditorKeyMonitor: NSViewRepresentable {
     let onUndo: () -> Void
     let onRedo: () -> Void
     let onDelete: () -> Bool
+    let onCopy: () -> Bool
+    let onPaste: () -> Bool
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -888,6 +980,18 @@ private struct PDFEditorKeyMonitor: NSViewRepresentable {
 
                 let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
                 let key = event.charactersIgnoringModifiers?.lowercased()
+
+                if flags.contains(.command),
+                   !flags.contains(.shift),
+                   !flags.contains(.option),
+                   !flags.contains(.control) {
+                    if key == "c" {
+                        return self.parent.onCopy() ? nil : event
+                    }
+                    if key == "v" {
+                        return self.parent.onPaste() ? nil : event
+                    }
+                }
 
                 if key == "z", flags.contains(.command) {
                     if flags.contains(.shift) {

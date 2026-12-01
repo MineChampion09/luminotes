@@ -651,6 +651,11 @@ private struct PDFTextBoxView: View {
             alignment: .topLeading
         )
         .position(x: displayRect.midX, y: displayRect.midY)
+        .onAppear {
+            if editingBoxID == box.id {
+                draft = box.text
+            }
+        }
         .onChange(of: editingBoxID) { old, new in
             if new == box.id {
                 draft = box.text
