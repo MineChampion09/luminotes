@@ -1131,6 +1131,10 @@ final class BlockTextView: NSTextView {
         for other in BlockTextRegistry.shared.allTextViews where other !== self {
             other.clearInactiveSelection()
         }
+        // The placeholder is only drawn while this view is first responder.
+        // Focus can arrive after the view's initial draw, so repaint here or an
+        // already-empty block would keep the stale, placeholder-free drawing.
+        needsDisplay = true
         return true
     }
 
