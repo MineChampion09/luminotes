@@ -18,20 +18,66 @@ final class DatabaseFormulaTests: XCTestCase {
         XCTAssertNotNil(DatabaseFormula.validate("\"unterminated"))
     }
 
-    func testFormatNumberUsesIntegerForWholeValues() {
-        XCTAssertEqual(DatabaseFormula.formatNumber(42), "42")
-        XCTAssertEqual(DatabaseFormula.formatNumber(-7), "-7")
-        XCTAssertEqual(DatabaseFormula.formatNumber(0), "0")
+    func testEmptyFormulaEvaluatesToEmptyString() {
+        XCTAssertEqual(evaluate(""), "")
     }
 
-    func testFormatNumberTrimsTrailingZeros() {
-        XCTAssertEqual(DatabaseFormula.formatNumber(3.14159), "3.14")
-        XCTAssertEqual(DatabaseFormula.formatNumber(2.5), "2.5")
-        XCTAssertEqual(DatabaseFormula.formatNumber(1.10), "1.1")
+    func testArithmeticResults() {
+        XCTAssertEqual(evaluate("1 + 1"), "2")
+        XCTAssertEqual(evaluate("6 * 7"), "42")
+        XCTAssertEqual(evaluate("10 - 3.5"), "6.5")
     }
 
-    func testFormatNumberRejectsNonFiniteValues() {
-        XCTAssertEqual(DatabaseFormula.formatNumber(.infinity), "")
-        XCTAssertEqual(DatabaseFormula.formatNumber(.nan), "")
+    func testDivisionIsRoundedToTwoDecimalsAndStripsZeros() {
+        XCTAssertEqual(evaluate("10 / 4"), "2.5")
+        XCTAssertEqual(evaluate("1 / 3"), "0.33")
+        XCTAssertEqual(evaluate("9 / 3"), "3")
+    }
+
+    func testDivisionByZeroIsEmpty() {
+        XCTAssertEqual(evaluate("1 / 0"), "")
+    }
+
+    func testComparisonRendersAsYesNo() {
+        XCTAssertEqual(evaluate("2 > 1"), "Yes")
+        XCTAssertEqual(evaluate("2 < 1"), "No")
+    }
+
+    func testStringFunctions() {
+        XCTAssertEqual(evaluate("upper(\"abc\")"), "ABC")
+        XCTAssertEqual(evaluate("lower(\"ABC\")"), "abc")
+        XCTAssertEqual(evaluate("concat(\"a\", \"b\")"), "ab")
+        XCTAssertEqual(evaluate("length(\"abc\")"), "3")
+    }
+
+    func testConditionalFunction() {
+        XCTAssertEqual(evaluate("if(1 > 0, \"yes\", \"no\")"), "yes")
+        XCTAssertEqual(evaluate("if(1 < 0, \"yes\", \"no\")"), "no")
+    }
+
+    func testInvalidFormulaEvaluatesToError() {
+        XCTAssertEqual(evaluate("1 +"), "#ERROR")
+    }
+
+    // MARK: - Helpers
+
+    private func evaluate(_ source: String) -> String {
+        let property = DatabaseProperty(name: "Calc", type: .formula, formula: source)
+        let config = DatabaseConfig(properties: [property], views: [])
+        return DatabaseFormula.evaluate(property: property, row: makeRow(), config: config)
+    }
+
+    private func makeRow() -> DatabaseRow {
+        DatabaseRow(
+            id: "row-1",
+            url: URL(fileURLWithPath: "/tmp/row-1.md"),
+            relativePath: "row-1.md",
+            title: "Row",
+            fileExtension: "md",
+            isMarkdown: true,
+            createdAt: Date(timeIntervalSince1970: 0),
+            modifiedAt: Date(timeIntervalSince1970: 0),
+            values: [:]
+        )
     }
 }
