@@ -716,6 +716,83 @@ private final class TableColumnWidthCache {
     }
 }
 
+private final class TableRowHeightCache {
+    private var table: TableData?
+    private var widths: [CGFloat] = []
+    private var heights: [CGFloat] = []
+
+    func cachedHeights(for table: TableData, widths: [CGFloat]) -> [CGFloat]? {
+        guard self.table == table, self.widths == widths else { return nil }
+        return heights
+    }
+
+    func store(_ heights: [CGFloat], for table: TableData, widths: [CGFloat]) {
+        self.table = table
+        self.widths = widths
+        self.heights = heights
+    }
+}
+
+@MainActor
+private enum TableCellMetrics {
+    static let horizontalPadding: CGFloat = 18
+    static let verticalPadding: CGFloat = 14
+    static let minimumHeight: CGFloat = 29
+
+    static func hasInlineFormatting(_ text: String) -> Bool {
+        text.contains("$")
+            || text.contains("*")
+            || text.contains("_")
+            || text.contains("`")
+            || text.contains("~")
+            || text.contains("[[")
+            || text.contains("](")
+    }
+
+    static func height(for text: String, cellWidth: CGFloat, isHeader: Bool) -> CGFloat {
+        let contentWidth = max(cellWidth - horizontalPadding, 1)
+        let font = NSFont.systemFont(ofSize: 12.5, weight: isHeader ? .semibold : .regular)
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.lineSpacing = 0
+
+        let plainHeight = (text as NSString).boundingRect(
+            with: NSSize(width: contentWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font, .paragraphStyle: paragraphStyle]
+        ).height
+
+        var renderedHeight: CGFloat = 0
+        if hasInlineFormatting(text) {
+            let attributed = MarkdownParser.parseInline(text).attributedString(
+                baseFont: font,
+                color: .luminotesPrimaryText,
+                paragraphStyle: paragraphStyle,
+                allowsInlineStyles: true,
+                mathDisplayStyle: true
+            )
+            renderedHeight = measuredHeight(attributed, width: contentWidth)
+        }
+
+        return max(ceil(max(plainHeight, renderedHeight)) + verticalPadding, minimumHeight)
+    }
+
+    private static func measuredHeight(_ attributed: NSAttributedString, width: CGFloat) -> CGFloat {
+        let textContainer = NSTextContainer(
+            size: NSSize(width: width, height: .greatestFiniteMagnitude)
+        )
+        textContainer.lineFragmentPadding = 0
+
+        let layoutManager = NSLayoutManager()
+        layoutManager.addTextContainer(textContainer)
+
+        let storage = NSTextStorage(attributedString: attributed)
+        storage.addLayoutManager(layoutManager)
+        layoutManager.ensureLayout(for: textContainer)
+
+        return ceil(layoutManager.usedRect(for: textContainer).height)
+    }
+}
+
 private struct TableBlockView: View {
     let viewModel: EditorViewModel
     let block: Block
@@ -723,6 +800,7 @@ private struct TableBlockView: View {
     @AppStorage("Luminotes.tableLayoutMode") private var layoutMode: TableLayoutMode = .fillWidth
     @State private var availableWidth: CGFloat = 0
     @State private var widthCache = TableColumnWidthCache()
+    @State private var heightCache = TableRowHeightCache()
 
     private var table: TableData {
         block.table ?? TableData()
@@ -780,8 +858,41 @@ private struct TableBlockView: View {
         }
     }
 
+    private func rowHeights(for widths: [CGFloat]) -> [CGFloat] {
+        if let cached = heightCache.cachedHeights(for: table, widths: widths) {
+            return cached
+        }
+
+        let heights = (0..<table.rowCount).map { row in
+            (0..<columns).reduce(CGFloat(0)) { result, column in
+                let width = widths.indices.contains(column) ? widths[column] : 120
+                let text = cellText(row: row, column: column)
+                return max(
+                    result,
+                    TableCellMetrics.height(
+                        for: text,
+                        cellWidth: width,
+                        isHeader: row == 0
+                    )
+                )
+            }
+        }
+        heightCache.store(heights, for: table, widths: widths)
+        return heights
+    }
+
+    private func cellText(row: Int, column: Int) -> String {
+        guard table.rows.indices.contains(row),
+              table.rows[row].indices.contains(column) else {
+            return ""
+        }
+        return table.rows[row][column]
+    }
+
     var body: some View {
         let widths = columnWidths
+        let heights = rowHeights(for: widths)
+        let totalHeight = heights.reduce(0, +)
 
         return VStack(alignment: .leading, spacing: 0) {
             ScrollView(.horizontal, showsIndicators: false) {
@@ -792,9 +903,9 @@ private struct TableBlockView: View {
                                 cell(row: row, column: column)
                                     .frame(
                                         width: widths.indices.contains(column) ? widths[column] : 120,
-                                        alignment: .leading
+                                        height: heights.indices.contains(row) ? heights[row] : 0,
+                                        alignment: .topLeading
                                     )
-                                    .frame(maxHeight: .infinity, alignment: .topLeading)
                                     .background(row == 0 ? Palette.hover : Color.clear)
                                     .overlay(alignment: .trailing) {
                                         if column < columns - 1 {
@@ -817,6 +928,7 @@ private struct TableBlockView: View {
                 .opaquePanel(cornerRadius: 6)
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
+            .frame(height: totalHeight, alignment: .topLeading)
             .background(
                 GeometryReader { proxy in
                     Color.clear.preference(
@@ -850,13 +962,7 @@ private struct MathTableCell: View {
     @Environment(\.colorScheme) private var colorScheme
 
     private var hasInlineFormatting: Bool {
-        text.contains("$")
-            || text.contains("*")
-            || text.contains("_")
-            || text.contains("`")
-            || text.contains("~")
-            || text.contains("[[")
-            || text.contains("](")
+        TableCellMetrics.hasInlineFormatting(text)
     }
 
     private var showsRenderedContent: Bool {
