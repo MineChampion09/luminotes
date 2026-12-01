@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build:
-    name: Build
+    name: Build and test
     runs-on: macos-26
     steps:
       - name: Check out
@@ -30,3 +30,37 @@ jobs:
             -derivedDataPath .build \
             CODE_SIGNING_ALLOWED=NO \
             build
+
+      - name: Test
+        run: |
+          xcodebuild test \
+            -project Luminotes.xcodeproj \
+            -scheme Luminotes \
+            -destination 'platform=macOS' \
+            -derivedDataPath .build \
+            -resultBundlePath TestResults.xcresult \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Smoke launch
+        run: |
+          APP=".build/Build/Products/Debug/Luminotes.app"
+          test -d "$APP"
+          "$APP/Contents/MacOS/Luminotes" &
+          PID=$!
+          sleep 8
+          if kill -0 "$PID" 2>/dev/null; then
+            echo "App launched and stayed alive for 8s"
+            kill "$PID"
+            wait "$PID" 2>/dev/null || true
+          else
+            echo "App exited during the first 8 seconds"
+            exit 1
+          fi
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: TestResults.xcresult
+          if-no-files-found: ignore
