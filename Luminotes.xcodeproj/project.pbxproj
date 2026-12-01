@@ -47,6 +47,12 @@
 		B00000000000000000000A5 /* DatabaseFormula.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0000000000000000000064 /* DatabaseFormula.swift */; };
 		B00000000000000000000A6 /* DatabaseComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0000000000000000000065 /* DatabaseComponents.swift */; };
 		B00000000000000000000A7 /* DatabaseSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0000000000000000000066 /* DatabaseSettingsView.swift */; };
+		D0000000000000000000012 /* BlockModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0000000000000000000018 /* BlockModelTests.swift */; };
+		D0000000000000000000013 /* TableDataTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0000000000000000000019 /* TableDataTests.swift */; };
+		D0000000000000000000014 /* RichTextTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0000000000000000000020 /* RichTextTests.swift */; };
+		D0000000000000000000015 /* MarkdownCodecTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0000000000000000000021 /* MarkdownCodecTests.swift */; };
+		D0000000000000000000016 /* MarkdownParserTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0000000000000000000022 /* MarkdownParserTests.swift */; };
+		D0000000000000000000017 /* DatabaseFormulaTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0000000000000000000023 /* DatabaseFormulaTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -91,7 +97,24 @@
 		F0000000000000000000064 /* DatabaseFormula.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DatabaseFormula.swift; sourceTree = "<group>"; };
 		F0000000000000000000065 /* DatabaseComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DatabaseComponents.swift; sourceTree = "<group>"; };
 		F0000000000000000000066 /* DatabaseSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DatabaseSettingsView.swift; sourceTree = "<group>"; };
+		D0000000000000000000018 /* BlockModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BlockModelTests.swift; sourceTree = "<group>"; };
+		D0000000000000000000019 /* TableDataTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TableDataTests.swift; sourceTree = "<group>"; };
+		D0000000000000000000020 /* RichTextTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RichTextTests.swift; sourceTree = "<group>"; };
+		D0000000000000000000021 /* MarkdownCodecTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownCodecTests.swift; sourceTree = "<group>"; };
+		D0000000000000000000022 /* MarkdownParserTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownParserTests.swift; sourceTree = "<group>"; };
+		D0000000000000000000023 /* DatabaseFormulaTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DatabaseFormulaTests.swift; sourceTree = "<group>"; };
+		D0000000000000000000010 /* LuminotesTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = LuminotesTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
+
+/* Begin PBXContainerItemProxy section */
+		D0000000000000000000009 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = X0000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = T0000000000000000000001;
+			remoteInfo = Luminotes;
+		};
+/* End PBXContainerItemProxy section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		P0000000000000000000002 /* Frameworks */ = {
@@ -102,6 +125,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		D0000000000000000000003 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -109,6 +139,7 @@
 			isa = PBXGroup;
 			children = (
 				G0000000000000000000002 /* Luminotes */,
+				D0000000000000000000011 /* LuminotesTests */,
 				G0000000000000000000003 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -203,9 +234,23 @@
 		G0000000000000000000003 /* Products */ = {
 			isa = PBXGroup;
 			children = (
+				D0000000000000000000010 /* LuminotesTests.xctest */,
 				F000000000000000000005C /* Luminotes.app */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		D0000000000000000000011 /* LuminotesTests */ = {
+			isa = PBXGroup;
+			children = (
+				D0000000000000000000018 /* BlockModelTests.swift */,
+				D0000000000000000000019 /* TableDataTests.swift */,
+				D0000000000000000000020 /* RichTextTests.swift */,
+				D0000000000000000000021 /* MarkdownCodecTests.swift */,
+				D0000000000000000000022 /* MarkdownParserTests.swift */,
+				D0000000000000000000023 /* DatabaseFormulaTests.swift */,
+			);
+			path = LuminotesTests;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -231,6 +276,24 @@
 			productReference = F000000000000000000005C /* Luminotes.app */;
 			productType = "com.apple.product-type.application";
 		};
+		D0000000000000000000001 /* LuminotesTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = D0000000000000000000005 /* Build configuration list for PBXNativeTarget "LuminotesTests" */;
+			buildPhases = (
+				D0000000000000000000002 /* Sources */,
+				D0000000000000000000003 /* Frameworks */,
+				D0000000000000000000004 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				D0000000000000000000008 /* PBXTargetDependency */,
+			);
+			name = LuminotesTests;
+			productName = LuminotesTests;
+			productReference = D0000000000000000000010 /* LuminotesTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -243,6 +306,10 @@
 				TargetAttributes = {
 					T0000000000000000000001 = {
 						CreatedOnToolsVersion = 27.1;
+					};
+					D0000000000000000000001 = {
+						CreatedOnToolsVersion = 27.1;
+						TestTargetID = T0000000000000000000001;
 					};
 				};
 			};
@@ -262,6 +329,7 @@
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
+				D0000000000000000000001 /* LuminotesTests */,
 				T0000000000000000000001 /* Luminotes */,
 			);
 		};
@@ -275,6 +343,13 @@
 				B000000000000000000005A /* Assets.xcassets in Resources */,
 				B000000000000000000009E /* AppIcon.icon in Resources */,
 				B000000000000000000009A /* pele.global.js in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D0000000000000000000004 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -324,6 +399,19 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		D0000000000000000000002 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D0000000000000000000012 /* BlockModelTests.swift in Sources */,
+				D0000000000000000000013 /* TableDataTests.swift in Sources */,
+				D0000000000000000000014 /* RichTextTests.swift in Sources */,
+				D0000000000000000000015 /* MarkdownCodecTests.swift in Sources */,
+				D0000000000000000000016 /* MarkdownParserTests.swift in Sources */,
+				D0000000000000000000017 /* DatabaseFormulaTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin XCRemoteSwiftPackageReference section */
@@ -344,6 +432,14 @@
 			productName = SwiftUIMath;
 		};
 /* End XCSwiftPackageProductDependency section */
+
+/* Begin PBXTargetDependency section */
+		D0000000000000000000008 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = T0000000000000000000001 /* Luminotes */;
+			targetProxy = D0000000000000000000009 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		C0000000000000000000001 /* Debug */ = {
@@ -514,6 +610,44 @@
 			};
 			name = Release;
 		};
+		D0000000000000000000006 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 1.4.1;
+				PRODUCT_BUNDLE_IDENTIFIER = com.luminotes.LuminotesTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.0;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Luminotes.app/Contents/MacOS/Luminotes";
+			};
+			name = Debug;
+		};
+		D0000000000000000000007 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 1.4.1;
+				PRODUCT_BUNDLE_IDENTIFIER = com.luminotes.LuminotesTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.0;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Luminotes.app/Contents/MacOS/Luminotes";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -531,6 +665,15 @@
 			buildConfigurations = (
 				C0000000000000000000003 /* Debug */,
 				C0000000000000000000004 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		D0000000000000000000005 /* Build configuration list for PBXNativeTarget "LuminotesTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				D0000000000000000000006 /* Debug */,
+				D0000000000000000000007 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
